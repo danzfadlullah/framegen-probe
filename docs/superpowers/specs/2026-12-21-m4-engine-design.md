@@ -23,7 +23,8 @@ repo aplikasi jadi nanti. Keputusan pengguna (chat 2026-12-21):
    sebagai mesin (lihat Approaches D).
 4. Engine ditulis dalam **Rust**: aplikasi AFG jadi direncanakan berbasis Rust, jadi mesin
    M4 adalah benih produk itu — lift-and-shift menjadi menyalin, bukan menulis ulang.
-   Aplikasi probe yang ada (Java + `vkbench.cpp` C++) tetap apa adanya.
+   Aplikasi probe yang ada (Java + `vkbench.cpp` C++) tetap — dengan caveat: repo saat ini
+   tidak bisa di-build dan harus diperbaiki dulu (lihat Fase 0).
 
 ## Tujuan
 
@@ -36,8 +37,8 @@ repo aplikasi jadi nanti. Keputusan pengguna (chat 2026-12-21):
   vs kebutuhan, capture gap, missed vsync, kedalaman antrean, pelanggaran urutan (harus 0),
   waktu GPU p50/p95, distribusi t.
 - Engine berupa unit lift-and-shift: crate Rust mandiri + shader + permukaan AIDL yang jelas.
-- Regresi hijau: uji lama (AHB, quality, Vulkan report, present v61) tetap lulus karena
-  `vkbench.cpp` tidak disentuh.
+- Regresi hijau: uji lama (AHB, quality, Vulkan report, present v61) tetap lulus —
+  `vkbench.cpp` tidak disentuh, dan deklarasi JNI yang hilang dipulihkan di Fase 0.
 
 ## Non-goals
 
@@ -111,6 +112,44 @@ repo aplikasi jadi nanti. Keputusan pengguna (chat 2026-12-21):
   pengguna menyediakan DLL-nya sendiri. **Dihapus** per keputusan pengguna 2026-12-21:
   aplikasi final hanya memakai mesin buatan sendiri.
 
+## Fase 0 — Perbaikan repo (pra-M4)
+
+Hasil builder check, terverifikasi ulang pada commit yang ada (diff `8195334^..8195334`,
+grep pemanggilan, isi wrapper/AGP): HEAD tidak bisa di-build karena dua kerusakan dari
+episode "Fix" 2026-12-21:
+
+1. **`GpuBridge.java` kehilangan deklarasi yang masih dipakai.** Commit `8195334`
+   ("Fix GpuBridge", hanya menyentuh berkas itu) memotong 97 → 43 baris dan menghapus
+   `ensureLoaded()` tanpa argumen, `nativeVulkanReport()`, `nativeComputeBench()`, dan
+   `nativeOverlayPresentLoop()` — semuanya masih dipanggil `MainActivity` (baris 177, 178,
+   192, 303, 304) dan simbol JNI-nya masih diekspor `vkbench.cpp` (baris 901, 2325, 2684;
+   `nativeOverlayPresentOnce` di 2422 tanpa pemanggil Java). Hasil: error kompilasi Java.
+   Versi lengkapnya ada verbatim di `8195334^`.
+2. **Wrapper Gradle vs AGP tidak kompatibel.** Wrapper = Gradle 8.2; AGP 8.6.1 menuntut
+   Gradle ≥ 8.7. `./gradlew` gagal sebelum kompilasi.
+
+Arah perbaikan menunggu satu jawaban pengguna: **pulihkan** atau **pangkas**. Rekomendasi:
+pulihkan, karena commit perbaikannya menyentuh satu berkas saja (MainActivity tidak ikut
+dipangkas), deretan commit adalah episode perbaikan ("Fix truncated ProbeRunner" dkk.),
+APK v61 di `share-site/` jelas di-build sebelum kerusakan, dan daftar regresi dokumen ini
+mempertahankan "Vulkan report" + present v61.
+
+**Jika pulihkan (fase 0):**
+- Kembalikan 4 deklarasi + overload `ensureLoaded()` dari `8195334^`, disesuaikan dengan
+  penamaan pustaka sekarang (`loadLibrary("vkbench")`, bukan `"probe"`).
+- Naikkan wrapper Gradle ke ≥ 8.7 (8.7 = perubahan minimal untuk AGP 8.6.1; JDK 17 +
+  compileSdk 34 aman).
+- Betulkan rujukan `libprobe.so` → `libvkbench.so` di `MainActivity` (baris 166, 297).
+- Lingkungan build disambungkan: tidak ada `local.properties`; NDK mesin 28.2 vs rujukan
+  proyek 27.0.12077973 — builder memutuskan: pin NDK 27 via sdkmanager, atau adaptasi
+  (detail eksekusi, bukan desain).
+
+**Jika pangkas:** pemanggilan di `MainActivity` dipangkas, daftar regresi dikecilkan
+("Vulkan report" + fallback present-loop hilang), dan dokumen ini dikoreksi karena
+bertentangan dengan tujuannya sendiri.
+
+Wrapper naik ke ≥ 8.7 dalam kedua arah — tanpa itu repo tidak bisa di-build.
+
 ## Arsitektur
 
 ### Berkas dan antarmuka
@@ -139,6 +178,10 @@ Shizuku: laporan galat jelas, tanpa fallback di proses app (capture tidak mungki
   `libafg_engine.so` disalin ke `jniLibs/arm64-v8a/`.
 - Tautan FFI meniru CMakeLists sekarang (`Vulkan`, `android`, `log`); tambah `nativewindow`
   bila simbol `ANativeWindow` perlu di-link eksplisit.
+- Persiapan mesin (sekali): rustup + `cargo-ndk` + target `aarch64-linux-android`;
+  crates.io terjangkau dari mesin build (terverifikasi builder check).
+- Lingkungan build repo probe disambungkan dulu: tidak ada `local.properties`; NDK mesin
+  28.2 vs rujukan proyek 27.0.12077973 (lihat Fase 0).
 
 ### Catatan Rust
 
@@ -161,7 +204,8 @@ Shizuku: laporan galat jelas, tanpa fallback di proses app (capture tidak mungki
    + nomor urut, lalu `nativeEnginePushFrame(ctx, hb, stampNs, seq)`. Setelah push kembali
    (berhasil atau ditolak), Java menutup `HardwareBuffer` — kepemilikan pindah ke native
    (`AHardwareBuffer_acquire` di sisi native saat push). Capture yang lambat tidak
-   memblokir yang lain: loop hanya berjalan sealir token; gap dicatat native.
+   memblokir yang lain: loop hanya berjalan sealir token; gap dicatat native. Sumber
+   refresh untuk token pacing: `Display.getRefreshRate()` dibaca thread capture.
 2. **Thread engine (Rust, di `libafg_engine.so`).** Miliki context Vulkan (instance/device/queue/swapchain di
    atas `ANativeWindow` dari surface overlay). Menunggu ≥ 2 frame nyata → pilih pasangan
    terbaru (A = sebelumnya, B = sekarang) → rekam pass search (tiled, ukuran 1/4, 81 tap) +
@@ -170,7 +214,10 @@ Shizuku: laporan galat jelas, tanpa fallback di proses app (capture tidak mungki
    swapchain image → present). Frame hasil dari pasangan (A,B) dipresent setelah B dan
    sebelum frame nyata berikutnya. Bila generasi selesai terlambat (frame nyata berikutnya
    sudah jalan), generasi itu **dilewati** dan dihitung sebagai `skipped` — frame nyata tidak
-   pernah menunggu generasi (pelajaran v26: jangan tahan pasokan).
+   pernah menunggu generasi (pelajaran v26: jangan tahan pasokan). Bila tidak ada frame
+   baru di saat vsync: frame nyata terakhir dipresent ulang, dihitung `ulang` (preseden
+   v26). Interval present diukur native (FIFO) untuk ambang missed-vsync dan
+   `interval_target` pada t.
 4. **Pacing.** Swapchain FIFO memberi vsync native. Batasi in-flight dengan fence: tunggu
    fence frame N−2 sebelum submit N (maks 2 submit tertunda). Tidak ada `vkDeviceWaitIdle`
    per frame (dosa v61); idle hanya saat stop. Missed vsync = gap present > 1,5× periode
@@ -208,6 +255,8 @@ mekanisme quality test, bukan engine. Laporan mencetak distribusi t.
 - Urutan stop: hentikan thread capture → selesaikan generasi in-flight → present frame
   terakhir yang tertib → lepas semua (fence, semaphore, swapchain, surface, window) →
   hitung "frame tertinggal di antrean" (harus 0 — gerbang M4).
+- Kedalaman antrean saat stop = submit yang masih outstanding setelah semua fence
+  terkuras; tidak butuh `VK_KHR_present_wait`.
 - `startEngine` non-blocking (binder call panjang untuk run 30–60 dtk itu rapuh):
   `startEngine` langsung kembali, `engineReport()` polling sampai engine selesai.
 - Code tag v62 + mekanisme restart v12 berlaku untuk method engine juga.
@@ -264,8 +313,11 @@ Teks ala probe (dipanggil `engineReport()`), berisi minimal:
 
 1. **Keputusan shader**: `lsfg_tiled.comp`/`lsfg_warp.comp` dianggap kode milik proyek
    (ditulis untuk probe ini, ter-embed oleh `gen_shaders.sh`), bukan salinan dari lsfg-vk
-   atau lsfg-mali yang berlisensi GPL. Kalau ada yang diadaptasi dari sana, lisensi repo
-   aplikasi jadi nanti ikut terikat — perlu diketahui sebelum repo baru dibuat.
+   atau lsfg-mali yang berlisensi GPL. Builder check menemukan bukti pendukung: kedua
+   shader tanpa header lisensi/attribusi, dan komentar versinya melacak sejarah v36–v48
+   proyek ini sendiri. Tidak memblokir M4; kalau ternyata ada yang diadaptasi dari sumber
+   GPL, lisensi repo aplikasi jadi nanti ikut terikat — konfirmasi ulang saat repo baru
+   dibuat.
 2. **"Aplikasi lain" untuk uji M4 = aplikasi apa pun yang bergerak** (video/player/game);
    game nyata + gerbang FPS/latensi tetap M5.
 3. Commit dokumen ini memakai identitas git lokal placeholder; silakan amend kalau mau
@@ -275,10 +327,8 @@ Teks ala probe (dipanggil `engineReport()`), berisi minimal:
 
 - Integrasi build Gradle–cargo persis dan layout modul crate (`vk.rs`, `ring.rs`,
   `chain.rs`, `present.rs`, `jni.rs`, `report.rs`).
-- Ketidakcocokan penamaan pustaka native yang sudah ada: `MainActivity` merujuk
-  `libprobe.so`, tetapi CMake membangun target `vkbench` (`libvkbench.so`). Engine harus
-  bisa dimuat dengan nama yang benar; periksa apakah rujukan lama itu rusak — kalau ya,
-  betulkan sekalian, kalau tidak, biarkan.
+- Penamaan pustaka native (`libprobe.so` vs `libvkbench.so`) sudah dipindah ke Fase 0;
+  engine konsisten memuat `libafg_engine.so` di build dan runtime.
 - Ukuran ring persis dan parameter pacing (token, ambang clamp).
 - Detail signature JNI push dan matriks penanganan galat (capture gagal, impor gagal,
   submit gagal, surface loss).

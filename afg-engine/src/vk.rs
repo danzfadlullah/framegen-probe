@@ -62,8 +62,10 @@ static AHB_SPV: &[u8] =
     include_bytes!("../../app/src/main/cpp/shaders/lsfg_ahb.spv");
 
 pub struct VkContext {
+    pub entry: Entry,
     pub instance: AshInstance,
     pub phys: vk::PhysicalDevice,
+    pub props: vk::PhysicalDeviceProperties,
     pub device: AshDevice,
     pub queue: vk::Queue,
     pub family: u32,
@@ -109,6 +111,12 @@ impl VkContext {
             let mut ici = vk::InstanceCreateInfo::default();
             ici.s_type = vk::StructureType::INSTANCE_CREATE_INFO;
             ici.p_application_info = &app_info;
+            // Ekstensi instance selalu diaktifkan: engine (Task 6) butuh surface
+            // Android + swapchain; offscreen (self-test) mengabaikannya tanpa rugi.
+            let inst_exts: [*const std::os::raw::c_char; 2] =
+                [c"VK_KHR_surface".as_ptr(), c"VK_KHR_android_surface".as_ptr()];
+            ici.enabled_extension_count = inst_exts.len() as u32;
+            ici.pp_enabled_extension_names = inst_exts.as_ptr();
 
             let instance = entry
                 .create_instance(&ici, None)
@@ -152,13 +160,16 @@ impl VkContext {
             let prio = 1.0f32;
             qci.p_queue_priorities = &prio;
 
-            let ext_names = [AHB_EXT.as_ptr()];
+            // Swapchain selalu; AHB bila tersedia (engine butuh keduanya).
+            let dev_exts: [*const std::os::raw::c_char; 2] =
+                [c"VK_KHR_swapchain".as_ptr(), AHB_EXT.as_ptr()];
+            let dev_ext_count = if ahb_ext { 2 } else { 1 };
             let mut dci = vk::DeviceCreateInfo::default();
             dci.s_type = vk::StructureType::DEVICE_CREATE_INFO;
             dci.queue_create_info_count = 1;
             dci.p_queue_create_infos = &qci;
-            dci.enabled_extension_count = 1;
-            dci.pp_enabled_extension_names = ext_names.as_ptr();
+            dci.enabled_extension_count = dev_ext_count;
+            dci.pp_enabled_extension_names = dev_exts.as_ptr();
 
             let device = instance
                 .create_device(phys, &dci, None)
@@ -441,9 +452,13 @@ impl VkContext {
                 .reset_fences(&[fence])
                 .map_err(|e| format!("vkResetFences (init) failed ({e:?})"))?;
 
+            let props = instance.get_physical_device_properties(phys);
+
             Ok(Self {
+                entry,
                 instance,
                 phys,
+                props,
                 device,
                 queue,
                 family,

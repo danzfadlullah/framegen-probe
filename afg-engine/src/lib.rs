@@ -7,8 +7,10 @@
 
 pub mod ahb;
 pub mod chain;
+pub mod engine;
 pub mod ffi;
 pub mod ring;
+pub mod scheduler;
 pub mod selftest;
 pub mod vk;
 
@@ -219,6 +221,114 @@ pub extern "system" fn Java_dev_framegen_probe_GpuBridge_nativeEngineChainReleas
 ) {
     if ctx != 0 {
         unsafe { drop(Box::from_raw(ctx as *mut chain::Chain)) };
+    }
+}
+
+// ---------------------------------------------------------------- engine (Task 6)
+
+/// Mulai mesin: swapchain di atas surface overlay + thread mesin.
+/// 0 = gagal (lihat nativeEngineLastError). Window menjadi milik host.
+#[no_mangle]
+pub extern "system" fn Java_dev_framegen_probe_GpuBridge_nativeEngineStart<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    surface: JObject<'local>,
+    seconds: jint,
+) -> jlong {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jlong> {
+            let raw_env = env.get_raw().cast::<c_void>();
+            let window = unsafe {
+                ffi::ANativeWindow_fromSurface(raw_env, surface.as_raw().cast::<c_void>())
+            };
+            if window.is_null() {
+                selftest::set_last_error("ANativeWindow_fromSurface failed");
+                return Ok(0);
+            }
+            match engine::EngineHost::new(window, seconds) {
+                Ok(host) => Ok(Box::into_raw(Box::new(host)) as *mut c_void as jlong),
+                Err(e) => {
+                    unsafe { ffi::ANativeWindow_release(window) };
+                    selftest::set_last_error(&e);
+                    Ok(0)
+                }
+            }
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// Dorong satu frame capture. 0 = diterima (referensi AHB jadi milik mesin);
+/// 1 = mesin tidak berjalan (referensi dilepas); -1 = galat.
+#[no_mangle]
+pub extern "system" fn Java_dev_framegen_probe_GpuBridge_nativeEnginePushFrame<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    ctx: jlong,
+    hb: JObject<'local>,
+    stamp_ns: jlong,
+    seq: jint,
+) -> jint {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jint> {
+            if ctx == 0 {
+                return Ok(-1);
+            }
+            let host = unsafe { &*(ctx as *const engine::EngineHost) };
+            let ahb = unsafe {
+                ffi::AHardwareBuffer_fromHardwareBuffer(
+                    env.get_raw().cast::<c_void>(),
+                    hb.as_raw().cast::<c_void>(),
+                )
+            };
+            if ahb.is_null() {
+                selftest::set_last_error("AHardwareBuffer_fromHardwareBuffer returned null");
+                return Ok(-1);
+            }
+            Ok(host.push_frame(ahb, stamp_ns, seq as u64) as jint)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// Hentikan mesin (thread berhenti di slot berikutnya; report menjadi final).
+#[no_mangle]
+pub extern "system" fn Java_dev_framegen_probe_GpuBridge_nativeEngineStop<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    ctx: jlong,
+) {
+    if ctx != 0 {
+        let host = unsafe { &*(ctx as *const engine::EngineHost) };
+        host.stop();
+    }
+}
+
+/// Laporan mesin (state line + hitungan; format penuh datang di Task 9).
+#[no_mangle]
+pub extern "system" fn Java_dev_framegen_probe_GpuBridge_nativeEngineReport<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    ctx: jlong,
+) -> JString<'local> {
+    let msg = if ctx == 0 {
+        "failed: null ctx".to_string()
+    } else {
+        let host = unsafe { &*(ctx as *const engine::EngineHost) };
+        host.report()
+    };
+    unowned_env
+        .with_env(move |env| -> jni::errors::Result<_> { env.new_string(&msg) })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// Lepas host mesin (panggil setelah report final; thread sudah berhenti).
+#[no_mangle]
+pub extern "system" fn Java_dev_framegen_probe_GpuBridge_nativeEngineRelease<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    ctx: jlong,
+) {
+    if ctx != 0 {
+        unsafe { drop(Box::from_raw(ctx as *mut engine::EngineHost)) };
     }
 }
 

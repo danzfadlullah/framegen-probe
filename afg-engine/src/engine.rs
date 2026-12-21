@@ -1,0 +1,970 @@
+//! Loop mesin M4 (Task 6): capture berirama -> ring -> rantai LSFG -> present
+//! tertib ke overlay. Satu konteks Vulkan (milik `Chain`) untuk impor AHB,
+//! compute, dan swapchain. Thread mesin memacing dirinya lewat acquire swapchain
+//! FIFO; thread capture Java mendorong frame lewat `EngineHost::push_frame`
+//! (JNI, Task 7).
+//!
+//! Kebijakan per slot vsync:
+//! 1. Generasi: bila pasangan tersedia dan slot generasi bebas -> impor A+B,
+//!    generate_pair (blocking), present hasil bila masih relevan (B lebih baru
+//!    belum datang); kalau tidak relevan -> skipped.
+//! 2. Frame nyata baru: impor + blit + present (segera; tidak pernah menunggu
+//!    generasi — pelajaran v26).
+//! 3. Tidak ada yang baru: present ulang frame nyata terakhir (`ulang`).
+//!
+//! In-flight submit dibatasi 2 slot fence; tanpa vkDeviceWaitIdle per frame.
+//! Entry point surface/swapchain dimuat manual via proc addr: modul extensions
+//! ash 0.38 privat.
+
+use std::ffi::{c_void, CStr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ash::vk;
+
+use crate::ahb::{self, ImportedAhb};
+use crate::chain::Chain;
+use crate::ffi;
+use crate::ring::{missed_vsync, FrameRing, PresentQueue};
+use crate::scheduler::GenSlot;
+use crate::vk::VkContext;
+
+const DEFAULT_INTERVAL_NS: i64 = 16_666_667; // 60 Hz sampai terkalibrasi.
+
+// ---- Entry point ekstensi (device/instance proc addr) ----
+
+type FnSurfaceSupport =
+    unsafe extern "system" fn(vk::PhysicalDevice, u32, vk::SurfaceKHR) -> u32;
+type FnSurfaceFormats = unsafe extern "system" fn(
+    vk::PhysicalDevice,
+    vk::SurfaceKHR,
+    *mut u32,
+    *mut vk::SurfaceFormatKHR,
+) -> vk::Result;
+type FnSurfaceCaps =
+    unsafe extern "system" fn(vk::PhysicalDevice, vk::SurfaceKHR, *mut vk::SurfaceCapabilitiesKHR) -> vk::Result;
+type FnCreateSwapchain = unsafe extern "system" fn(
+    vk::Device,
+    *const vk::SwapchainCreateInfoKHR,
+    *const c_void,
+    *mut vk::SwapchainKHR,
+) -> vk::Result;
+type FnSwapchainImages =
+    unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *mut u32, *mut vk::Image) -> vk::Result;
+type FnAcquireImage = unsafe extern "system" fn(
+    vk::Device,
+    vk::SwapchainKHR,
+    u64,
+    vk::Semaphore,
+    vk::Fence,
+    *mut u32,
+) -> vk::Result;
+type FnPresent =
+    unsafe extern "system" fn(vk::Device, *const vk::PresentInfoKHR) -> vk::Result;
+type FnDestroySwapchain =
+    unsafe extern "system" fn(vk::Device, vk::SwapchainKHR, *const c_void);
+type FnDestroySurface =
+    unsafe extern "system" fn(vk::Instance, vk::SurfaceKHR, *const c_void);
+
+#[repr(C)]
+struct AndroidSurfaceCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    window: *mut c_void,
+    flags: u32,
+}
+
+/// Proc addr device (ekstensi swapchain). Transmute ke tipe konkret terjadi di
+/// pemanggil — transmute generik tidak bisa terbukti sama ukurannya.
+fn dev_proc(ctx: &VkContext, name: &CStr) -> Result<vk::PFN_vkVoidFunction, String> {
+    let p = unsafe { ctx.instance.get_device_proc_addr(ctx.device.handle(), name.as_ptr()) };
+    match p {
+        Some(_) => Ok(p),
+        None => Err(format!("{name:?} missing (device ext?)")),
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Running,
+    Done,
+    Failed,
+}
+
+/// State bersama thread JNI dan thread mesin.
+pub struct EngineState {
+    pub phase: Phase,
+    pub reason: String,
+    pub ring: FrameRing,
+    pub presented_real: u64,
+    pub presented_gen: u64,
+    pub presented_repeat: u64,
+    pub skipped_gen: u64,
+    pub gen_wall_us: Vec<i64>,
+    pub missed: u64,
+    pub period_ns: i64,
+    pub depth_max: i64,
+    pub depth_at_stop: i64,
+}
+
+impl EngineState {
+    fn new() -> Self {
+        Self {
+            phase: Phase::Running,
+            reason: String::new(),
+            ring: FrameRing::new(DEFAULT_INTERVAL_NS),
+            presented_real: 0,
+            presented_gen: 0,
+            presented_repeat: 0,
+            skipped_gen: 0,
+            gen_wall_us: Vec::new(),
+            missed: 0,
+            period_ns: 0,
+            depth_max: 0,
+            depth_at_stop: 0,
+        }
+    }
+}
+
+/// Sumber gambar untuk blit present.
+#[derive(Copy, Clone)]
+enum SrcKind {
+    /// Impor baru (UNDEFINED -> TRANSFER_SRC).
+    FreshImported,
+    /// Keluaran chain (GENERAL -> TRANSFER_SRC, lalu kembali GENERAL).
+    Generated,
+    /// Frame nyata terakhir (sudah TRANSFER_SRC_OPTIMAL).
+    Repeated,
+}
+
+struct EngineVk {
+    chain: Chain,
+    surface: vk::SurfaceKHR,
+    swapchain: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    extent: vk::Extent2D,
+    img_sems: Vec<vk::Semaphore>,
+    ren_sems: Vec<vk::Semaphore>,
+    fences: Vec<vk::Fence>,
+    slot: usize,
+    present_queue: PresentQueue,
+    gen_slot: GenSlot,
+    last_real_import: Option<ImportedAhb>,
+    last_real_seq: u64,
+    real_w: i32,
+    real_h: i32,
+    last_acquire: Option<Instant>,
+    period_ns: i64,
+    period_samples: Vec<i64>,
+    gen_wall: Vec<i64>,
+    f_acquire_image: FnAcquireImage,
+    f_present: FnPresent,
+    f_destroy_swapchain: FnDestroySwapchain,
+    f_destroy_surface: FnDestroySurface,
+}
+
+/// Host yang dilihat JNI: flag stop, state bersama, handle thread, kepemilikan window.
+pub struct EngineHost {
+    stop: Arc<AtomicBool>,
+    state: Arc<Mutex<EngineState>>,
+    join: Option<std::thread::JoinHandle<()>>,
+    window: *mut ffi::ANativeWindow,
+}
+
+unsafe impl Send for EngineHost {}
+unsafe impl Sync for EngineHost {}
+
+impl EngineHost {
+    /// Bangun mesin: konteks chain 720x1600 + swapchain di atas window, lalu
+    /// jalankan thread mesin. Window menjadi milik host (dilepas saat drop).
+    pub fn new(window: *mut ffi::ANativeWindow, seconds: i32) -> Result<Self, String> {
+        let (w, h) = unsafe {
+            (ffi::ANativeWindow_getWidth(window).max(1) as u32,
+             ffi::ANativeWindow_getHeight(window).max(1) as u32)
+        };
+        let vk = EngineVk::new(window, w, h)?;
+        let duration = Duration::from_secs(seconds.max(1) as u64);
+        let stop = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(EngineState::new()));
+        let join = std::thread::Builder::new()
+            .name("afg-engine".into())
+            .spawn({
+                let stop = stop.clone();
+                let state = state.clone();
+                move || engine_loop(vk, state, stop, duration, Instant::now())
+            })
+            .map_err(|e| format!("spawn engine thread failed: {e}"))?;
+        Ok(Self {
+            stop,
+            state,
+            join: Some(join),
+            window,
+        })
+    }
+
+    /// Dorong satu frame capture. 0 = diterima (referensi AHB jadi milik
+    /// mesin); 1 = mesin tidak berjalan (referensi dilepas di sini).
+    pub fn push_frame(&self, ahb: *mut ffi::AHardwareBuffer, stamp_ns: i64, seq: u64) -> i32 {
+        let mut st = match self.state.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                unsafe { ffi::AHardwareBuffer_release(ahb) };
+                return -1;
+            }
+        };
+        if st.phase != Phase::Running {
+            drop(st);
+            unsafe { ffi::AHardwareBuffer_release(ahb) };
+            return 1;
+        }
+        st.ring.push(ahb as u64, stamp_ns, seq);
+        // Kalibrasi sekali: interval target = rata-rata gap capture pertama.
+        if st.ring.captured >= 3
+            && st.ring.interval_target_ns == DEFAULT_INTERVAL_NS
+            && st.ring.gap_count > 0
+        {
+            let avg = st.ring.gap_sum_ns / st.ring.gap_count as i64;
+            if avg > 4_000_000 && avg < 50_000_000 {
+                st.ring.interval_target_ns = avg;
+            }
+        }
+        0
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Laporan ala probe (format penuh datang di Task 9).
+    pub fn report(&self) -> String {
+        let st = match self.state.lock() {
+            Ok(g) => g,
+            Err(_) => return "report: state lock failed\n".to_string(),
+        };
+        let phase = match st.phase {
+            Phase::Running => "running",
+            Phase::Done => "done",
+            Phase::Failed => "failed",
+        };
+        let mut gens = st.gen_wall_us.clone();
+        gens.sort_unstable();
+        let pct = |v: &[i64], q: f64| -> f64 {
+            if v.is_empty() {
+                return 0.0;
+            }
+            let idx = (q * (v.len() as f64 - 1.0)).round() as usize;
+            v[idx.min(v.len() - 1)] as f64 / 1000.0
+        };
+        format!(
+            "{phase}: {}\n\
+             presented: real {} gen {} repeat {} | skipped gen {}\n\
+             captured {} | violations {} | capture repeats {}\n\
+             capture gap: count {} max {:.2} ms\n\
+             missed vsync: {} | period {} ns\n\
+             present depth: max {} at stop {}\n\
+             gen wall p50/p95: {:.2}/{:.2} ms\n",
+            st.reason,
+            st.presented_real,
+            st.presented_gen,
+            st.presented_repeat,
+            st.skipped_gen,
+            st.ring.captured,
+            st.ring.violations,
+            st.ring.repeats,
+            st.ring.gap_count,
+            st.ring.gap_max_ns as f64 / 1e6,
+            st.missed,
+            st.period_ns,
+            st.depth_max,
+            st.depth_at_stop,
+            pct(&gens, 0.50),
+            pct(&gens, 0.95),
+        )
+    }
+}
+
+impl Drop for EngineHost {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.join.take() {
+            let _ = h.join();
+        }
+        if !self.window.is_null() {
+            unsafe { ffi::ANativeWindow_release(self.window) };
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Vulkan setup
+
+impl EngineVk {
+    fn new(window: *mut ffi::ANativeWindow, w: u32, h: u32) -> Result<Self, String> {
+        let chain = Chain::new(720, 1600)?;
+        unsafe {
+            let ctx = &chain.ctx;
+
+            // VkSurfaceKHR dari ANativeWindow (VK_KHR_android_surface).
+            type FnCreateAndroidSurface = unsafe extern "system" fn(
+                *const AndroidSurfaceCreateInfo,
+                *const c_void,
+                *mut vk::SurfaceKHR,
+            ) -> vk::Result;
+            let pfn = ctx
+                .entry
+                .get_instance_proc_addr(
+                    ctx.instance.handle(),
+                    c"vkCreateAndroidSurfaceKHR".as_ptr(),
+                )
+                .ok_or_else(|| "vkCreateAndroidSurfaceKHR missing".to_string())?;
+            let create_android_surface: FnCreateAndroidSurface = std::mem::transmute(pfn);
+            let mut sci = AndroidSurfaceCreateInfo {
+                s_type: vk::StructureType::ANDROID_SURFACE_CREATE_INFO_KHR.as_raw() as u32,
+                p_next: std::ptr::null(),
+                window: window.cast::<c_void>(),
+                flags: 0,
+            };
+            let mut surface = vk::SurfaceKHR::null();
+            let r = create_android_surface(&mut sci, std::ptr::null(), &mut surface);
+            if r != vk::Result::SUCCESS {
+                return Err(format!("vkCreateAndroidSurfaceKHR failed ({r:?})"));
+            }
+
+            let f_surface_support: FnSurfaceSupport = ctx
+                .entry
+                .get_instance_proc_addr(
+                    ctx.instance.handle(),
+                    c"vkGetPhysicalDeviceSurfaceSupportKHR".as_ptr(),
+                )
+                .map(|p| std::mem::transmute(p))
+                .ok_or_else(|| "vkGetPhysicalDeviceSurfaceSupportKHR missing".to_string())?;
+            if f_surface_support(ctx.phys, ctx.family, surface) == 0 {
+                return Err("surface not supported on this queue family".to_string());
+            }
+
+            let f_surface_formats: FnSurfaceFormats = ctx
+                .entry
+                .get_instance_proc_addr(
+                    ctx.instance.handle(),
+                    c"vkGetPhysicalDeviceSurfaceFormatsKHR".as_ptr(),
+                )
+                .map(|p| std::mem::transmute(p))
+                .ok_or_else(|| "vkGetPhysicalDeviceSurfaceFormatsKHR missing".to_string())?;
+            let mut fmt_count: u32 = 0;
+            let _ = f_surface_formats(ctx.phys, surface, &mut fmt_count, std::ptr::null_mut());
+            let mut fmt = vk::SurfaceFormatKHR {
+                format: vk::Format::B8G8R8A8_UNORM,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            };
+            if fmt_count > 0 {
+                let mut formats = vec![vk::SurfaceFormatKHR::default(); fmt_count as usize];
+                let _ = f_surface_formats(ctx.phys, surface, &mut fmt_count, formats.as_mut_ptr());
+                for f in formats.iter().take(fmt_count as usize) {
+                    if f.format == vk::Format::B8G8R8A8_UNORM {
+                        fmt = *f;
+                        break;
+                    }
+                }
+            }
+
+            let f_surface_caps: FnSurfaceCaps = ctx
+                .entry
+                .get_instance_proc_addr(
+                    ctx.instance.handle(),
+                    c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR".as_ptr(),
+                )
+                .map(|p| std::mem::transmute(p))
+                .ok_or_else(|| "vkGetPhysicalDeviceSurfaceCapabilitiesKHR missing".to_string())?;
+            let mut caps = vk::SurfaceCapabilitiesKHR::default();
+            let r = f_surface_caps(ctx.phys, surface, &mut caps);
+            if r != vk::Result::SUCCESS {
+                return Err(format!(
+                    "vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed ({r:?})"
+                ));
+            }
+            let extent = if caps.current_extent.width != 0xFFFF_FFFF {
+                caps.current_extent
+            } else {
+                vk::Extent2D { width: w, height: h }
+            };
+
+            let f_create_swapchain: FnCreateSwapchain =
+                std::mem::transmute(dev_proc(ctx, c"vkCreateSwapchainKHR")?);
+            let f_swapchain_images: FnSwapchainImages =
+                std::mem::transmute(dev_proc(ctx, c"vkGetSwapchainImagesKHR")?);
+            let f_acquire_image: FnAcquireImage =
+                std::mem::transmute(dev_proc(ctx, c"vkAcquireNextImageKHR")?);
+            let f_present: FnPresent =
+                std::mem::transmute(dev_proc(ctx, c"vkQueuePresentKHR")?);
+            let f_destroy_swapchain: FnDestroySwapchain =
+                std::mem::transmute(dev_proc(ctx, c"vkDestroySwapchainKHR")?);
+            let f_destroy_surface: FnDestroySurface = ctx
+                .entry
+                .get_instance_proc_addr(
+                    ctx.instance.handle(),
+                    c"vkDestroySurfaceKHR".as_ptr(),
+                )
+                .map(|p| std::mem::transmute(p))
+                .ok_or_else(|| "vkDestroySurfaceKHR missing".to_string())?;
+
+            let mut min_count = caps.min_image_count + 1;
+            if caps.max_image_count > 0 && min_count > caps.max_image_count {
+                min_count = caps.max_image_count;
+            }
+            let mut composite = vk::CompositeAlphaFlagsKHR::OPAQUE;
+            if !caps.supported_composite_alpha.contains(vk::CompositeAlphaFlagsKHR::OPAQUE) {
+                composite = vk::CompositeAlphaFlagsKHR::INHERIT;
+            }
+            let mut swci = vk::SwapchainCreateInfoKHR::default();
+            swci.s_type = vk::StructureType::SWAPCHAIN_CREATE_INFO_KHR;
+            swci.surface = surface;
+            swci.min_image_count = min_count;
+            swci.image_format = fmt.format;
+            swci.image_color_space = fmt.color_space;
+            swci.image_extent = extent;
+            swci.image_array_layers = 1;
+            swci.image_usage =
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST;
+            swci.image_sharing_mode = vk::SharingMode::EXCLUSIVE;
+            swci.pre_transform = caps.current_transform;
+            swci.composite_alpha = composite;
+            // FIFO selalu: gerbang M4 tanpa tearing (spec), bukan IMMEDIATE.
+            swci.present_mode = vk::PresentModeKHR::FIFO;
+            swci.clipped = vk::TRUE;
+            let mut swapchain = vk::SwapchainKHR::null();
+            let r = f_create_swapchain(ctx.device.handle(), &swci, std::ptr::null(), &mut swapchain);
+            if r != vk::Result::SUCCESS {
+                return Err(format!("vkCreateSwapchainKHR failed ({r:?})"));
+            }
+
+            let mut img_count: u32 = 0;
+            let _ = f_swapchain_images(ctx.device.handle(), swapchain, &mut img_count, std::ptr::null_mut());
+            let mut images = vec![vk::Image::null(); img_count as usize];
+            let r =
+                f_swapchain_images(ctx.device.handle(), swapchain, &mut img_count, images.as_mut_ptr());
+            if r != vk::Result::SUCCESS {
+                return Err(format!("vkGetSwapchainImagesKHR failed ({r:?})"));
+            }
+            images.truncate(img_count as usize);
+
+            // Dua slot submit (in-flight <= 2).
+            let mut img_sems = Vec::new();
+            let mut ren_sems = Vec::new();
+            let mut fences = Vec::new();
+            for _ in 0..2 {
+                let mut sc = vk::SemaphoreCreateInfo::default();
+                sc.s_type = vk::StructureType::SEMAPHORE_CREATE_INFO;
+                img_sems.push(
+                    ctx.device
+                        .create_semaphore(&sc, None)
+                        .map_err(|e| format!("vkCreateSemaphore failed ({e:?})"))?,
+                );
+                ren_sems.push(
+                    ctx.device
+                        .create_semaphore(&sc, None)
+                        .map_err(|e| format!("vkCreateSemaphore failed ({e:?})"))?,
+                );
+                let mut fc = vk::FenceCreateInfo::default();
+                fc.s_type = vk::StructureType::FENCE_CREATE_INFO;
+                fences.push(
+                    ctx.device
+                        .create_fence(&fc, None)
+                        .map_err(|e| format!("vkCreateFence failed ({e:?})"))?,
+                );
+            }
+
+            Ok(Self {
+                chain,
+                surface,
+                swapchain,
+                images,
+                extent,
+                img_sems,
+                ren_sems,
+                fences,
+                slot: 0,
+                present_queue: PresentQueue::new(),
+                gen_slot: GenSlot::new(),
+                last_real_import: None,
+                last_real_seq: 0,
+                real_w: 0,
+                real_h: 0,
+                last_acquire: None,
+                period_ns: 0,
+                period_samples: Vec::new(),
+                gen_wall: Vec::new(),
+                f_acquire_image,
+                f_present,
+                f_destroy_swapchain,
+                f_destroy_surface,
+            })
+        }
+    }
+
+    /// Impor frame nyata (TRANSFER_SRC) dan jadikan frame ulang terakhir.
+    /// Melepas referensi AHB (impor memegang memorinya sendiri).
+    fn import_real(&mut self, handle: u64) -> Result<(), String> {
+        unsafe {
+            let buf = handle as *mut ffi::AHardwareBuffer;
+            let d = ahb::describe(buf);
+            let (fmt, alloc, bits, _ext) = ahb::get_props(&self.chain.ctx, buf)?;
+            let imp = ahb::import_image(
+                &self.chain.ctx,
+                buf,
+                fmt,
+                &d,
+                alloc,
+                bits,
+                vk::ImageUsageFlags::TRANSFER_SRC,
+            )?;
+            ffi::AHardwareBuffer_release(buf);
+            self.real_w = d.width as i32;
+            self.real_h = d.height as i32;
+            if let Some(old) = self.last_real_import.replace(imp) {
+                ahb::destroy_imported(&self.chain.ctx, old);
+            }
+            Ok(())
+        }
+    }
+
+    /// Generasi blocking: impor A+B (SAMPLED), generate_pair, cleanup.
+    /// Mengembalikan wall µs. Melepas referensi AHB keduanya.
+    fn generate(&mut self, ah: u64, bh: u64, t: f32) -> Result<i64, String> {
+        unsafe {
+            let ba = ah as *mut ffi::AHardwareBuffer;
+            let bb = bh as *mut ffi::AHardwareBuffer;
+            let t0 = Instant::now();
+            let da = ahb::describe(ba);
+            let db = ahb::describe(bb);
+            let (fa, alloc_a, bits_a, _e1) = ahb::get_props(&self.chain.ctx, ba)?;
+            let (fb, alloc_b, bits_b, _e2) = ahb::get_props(&self.chain.ctx, bb)?;
+            let imp_a = ahb::import_image(
+                &self.chain.ctx, ba, fa, &da, alloc_a, bits_a, vk::ImageUsageFlags::SAMPLED,
+            )?;
+            let imp_b =
+                match ahb::import_image(&self.chain.ctx, bb, fb, &db, alloc_b, bits_b, vk::ImageUsageFlags::SAMPLED) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        ahb::destroy_imported(&self.chain.ctx, imp_a);
+                        return Err(e);
+                    }
+                };
+            let r = self.chain.generate_pair(&imp_a, &imp_b, t);
+            ahb::destroy_imported(&self.chain.ctx, imp_a);
+            ahb::destroy_imported(&self.chain.ctx, imp_b);
+            ffi::AHardwareBuffer_release(ba);
+            ffi::AHardwareBuffer_release(bb);
+            r?;
+            Ok(t0.elapsed().as_micros() as i64)
+        }
+    }
+
+    /// Blit `src` ke swap image `img_idx` + submit + present pada slot saat ini.
+    fn blit_present(&mut self, src: vk::Image, kind: SrcKind, img_idx: u32) -> Result<(), String> {
+        unsafe {
+            let ctx = &self.chain.ctx;
+            let slot = self.slot;
+            ctx.device
+                .reset_command_buffer(ctx.cb, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("vkResetCommandBuffer (present) ({e:?})"))?;
+            let mut bi = vk::CommandBufferBeginInfo::default();
+            bi.s_type = vk::StructureType::COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT;
+            ctx.device
+                .begin_command_buffer(ctx.cb, &bi)
+                .map_err(|e| format!("vkBeginCommandBuffer (present) ({e:?})"))?;
+
+            let transfer_stage = vk::PipelineStageFlags::TRANSFER;
+            match kind {
+                SrcKind::FreshImported => {
+                    let b = VkContext::image_barrier(
+                        src,
+                        vk::ImageLayout::UNDEFINED,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        transfer_stage,
+                        vk::AccessFlags::empty(),
+                        vk::AccessFlags::TRANSFER_READ,
+                    );
+                    ctx.device.cmd_pipeline_barrier(
+                        ctx.cb,
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        transfer_stage,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[b],
+                    );
+                }
+                SrcKind::Generated => {
+                    let b = VkContext::image_barrier(
+                        src,
+                        vk::ImageLayout::GENERAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        transfer_stage,
+                        vk::AccessFlags::SHADER_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
+                    );
+                    ctx.device.cmd_pipeline_barrier(
+                        ctx.cb,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        transfer_stage,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[b],
+                    );
+                }
+                SrcKind::Repeated => {}
+            }
+
+            let dst = self.images[img_idx as usize];
+            let b = VkContext::image_barrier(
+                dst,
+                vk::ImageLayout::UNDEFINED,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                transfer_stage,
+                vk::AccessFlags::empty(),
+                vk::AccessFlags::TRANSFER_WRITE,
+            );
+            ctx.device.cmd_pipeline_barrier(
+                ctx.cb,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                transfer_stage,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[b],
+            );
+
+            let (src_w, src_h) = match kind {
+                SrcKind::Generated => (self.chain.full_w() as i32, self.chain.full_h() as i32),
+                _ => (self.real_w, self.real_h),
+            };
+            let mut blit = vk::ImageBlit::default();
+            blit.src_subresource = vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            blit.src_offsets = [
+                vk::Offset3D { x: 0, y: 0, z: 0 },
+                vk::Offset3D { x: src_w, y: src_h, z: 1 },
+            ];
+            blit.dst_subresource = blit.src_subresource;
+            blit.dst_offsets = [
+                vk::Offset3D { x: 0, y: 0, z: 0 },
+                vk::Offset3D {
+                    x: self.extent.width as i32,
+                    y: self.extent.height as i32,
+                    z: 1,
+                },
+            ];
+            ctx.device.cmd_blit_image(
+                ctx.cb,
+                src,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                dst,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[blit],
+                vk::Filter::LINEAR,
+            );
+
+            let b = VkContext::image_barrier(
+                dst,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::ImageLayout::PRESENT_SRC_KHR,
+                transfer_stage,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::AccessFlags::TRANSFER_WRITE,
+                vk::AccessFlags::empty(),
+            );
+            ctx.device.cmd_pipeline_barrier(
+                ctx.cb,
+                transfer_stage,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[b],
+            );
+            if let SrcKind::Generated = kind {
+                // Kembalikan keluaran chain ke GENERAL untuk generasi berikutnya.
+                let b = VkContext::image_barrier(
+                    src,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                    transfer_stage,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::AccessFlags::TRANSFER_READ,
+                    vk::AccessFlags::SHADER_WRITE,
+                );
+                ctx.device.cmd_pipeline_barrier(
+                    ctx.cb,
+                    transfer_stage,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[b],
+                );
+            }
+
+            ctx.device
+                .end_command_buffer(ctx.cb)
+                .map_err(|e| format!("vkEndCommandBuffer (present) ({e:?})"))?;
+
+            let mut si = vk::SubmitInfo::default();
+            si.s_type = vk::StructureType::SUBMIT_INFO;
+            si.wait_semaphore_count = 1;
+            si.p_wait_semaphores = &self.img_sems[slot];
+            let stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+            si.p_wait_dst_stage_mask = &stage;
+            si.command_buffer_count = 1;
+            si.p_command_buffers = &ctx.cb;
+            si.signal_semaphore_count = 1;
+            si.p_signal_semaphores = &self.ren_sems[slot];
+            ctx.device
+                .queue_submit(ctx.queue, &[si], self.fences[slot])
+                .map_err(|e| format!("vkQueueSubmit (present) failed ({e:?})"))?;
+
+            let mut pi = vk::PresentInfoKHR::default();
+            pi.s_type = vk::StructureType::PRESENT_INFO_KHR;
+            pi.wait_semaphore_count = 1;
+            pi.p_wait_semaphores = &self.ren_sems[slot];
+            pi.swapchain_count = 1;
+            pi.p_swapchains = &self.swapchain;
+            pi.p_image_indices = &img_idx;
+            let pr = (self.f_present)(ctx.device.handle(), &pi);
+            if pr != vk::Result::SUCCESS {
+                return Err(format!("vkQueuePresentKHR failed ({pr:?})"));
+            }
+
+            self.present_queue.submit();
+            Ok(())
+        }
+    }
+}
+
+impl Drop for EngineVk {
+    fn drop(&mut self) {
+        unsafe {
+            let ctx = &self.chain.ctx;
+            let _ = ctx.device.device_wait_idle();
+            for f in &self.fences {
+                let _ = ctx.device.destroy_fence(*f, None);
+            }
+            for s in &self.img_sems {
+                let _ = ctx.device.destroy_semaphore(*s, None);
+            }
+            for s in &self.ren_sems {
+                let _ = ctx.device.destroy_semaphore(*s, None);
+            }
+            (self.f_destroy_swapchain)(ctx.device.handle(), self.swapchain, std::ptr::null());
+            (self.f_destroy_surface)(ctx.instance.handle(), self.surface, std::ptr::null());
+            if let Some(imp) = self.last_real_import.take() {
+                ahb::destroy_imported(ctx, imp);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- loop mesin
+
+enum SlotOutcome {
+    Ok,
+    Done(String),
+    Failed(String),
+}
+
+fn engine_loop(
+    vk: EngineVk,
+    state: Arc<Mutex<EngineState>>,
+    stop: Arc<AtomicBool>,
+    duration: Duration,
+    start: Instant,
+) {
+    let mut vk = vk;
+    // Warmup: tunggu frame pertama (present sebelum ada frame = gambar kosong).
+    while !stop.load(Ordering::SeqCst) && start.elapsed() < duration {
+        if state.lock().unwrap().ring.latest().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if stop.load(Ordering::SeqCst) || start.elapsed() >= duration {
+        finish(&mut vk, &state, "stopped before first frame", Phase::Done);
+        return;
+    }
+    while !stop.load(Ordering::SeqCst) && start.elapsed() < duration {
+        match engine_slot(&mut vk, &state) {
+            SlotOutcome::Ok => {}
+            SlotOutcome::Done(reason) => {
+                finish(&mut vk, &state, &reason, Phase::Done);
+                return;
+            }
+            SlotOutcome::Failed(reason) => {
+                finish(&mut vk, &state, &reason, Phase::Failed);
+                return;
+            }
+        }
+    }
+    finish(&mut vk, &state, "duration reached", Phase::Done);
+}
+
+/// Satu slot vsync: reap fence slot -> acquire -> generasi? -> nyata? -> ulang?
+fn engine_slot(vk: &mut EngineVk, state: &Arc<Mutex<EngineState>>) -> SlotOutcome {
+    // Rotasi slot; tunggu fence submit sebelumnya (panen kedalaman).
+    vk.slot = (vk.slot + 1) % 2;
+    let slot = vk.slot;
+    unsafe {
+        let signaled = vk
+            .chain
+            .ctx
+            .device
+            .wait_for_fences(&[vk.fences[slot]], true, 200_000_000)
+            .is_ok();
+        if signaled {
+            vk.present_queue.reap();
+        }
+    }
+
+    // Acquire: FIFO mempace loop ke vsync.
+    let t_acq = Instant::now();
+    let mut img_idx: u32 = 0;
+    let ar = unsafe {
+        (vk.f_acquire_image)(
+            vk.chain.ctx.device.handle(),
+            vk.swapchain,
+            u64::MAX,
+            vk.img_sems[slot],
+            vk::Fence::null(),
+            &mut img_idx,
+        )
+    };
+    if ar != vk::Result::SUCCESS {
+        return SlotOutcome::Done(format!("surface lost or acquire failed ({ar:?})"));
+    }
+
+    // Pengukuran pacing + missed vsync (gap acquire > 1.5x periode).
+    if let Some(last) = vk.last_acquire {
+        let gap = t_acq.duration_since(last).as_nanos() as i64;
+        if vk.period_samples.len() < 30 {
+            vk.period_samples.push(gap);
+        }
+        if vk.period_ns == 0 && vk.period_samples.len() >= 8 {
+            let mut s = vk.period_samples.clone();
+            s.sort_unstable();
+            vk.period_ns = s[s.len() / 2];
+            state.lock().unwrap().period_ns = vk.period_ns;
+        }
+        if vk.period_ns > 0 && missed_vsync(gap, vk.period_ns) {
+            state.lock().unwrap().missed += 1;
+        }
+    }
+    vk.last_acquire = Some(t_acq);
+
+    // 1. Peluang generasi: pasangan tersedia + slot bebas.
+    let gen_job: Option<(u64, u64, f32, u64)> = {
+        let mut st = state.lock().unwrap();
+        if let Some(f) = st.ring.latest() {
+            if vk.gen_slot.can_take(f.seq) {
+                if let Some((a, b)) = st.ring.take_pair() {
+                    let t = st.ring.t_calc();
+                    let bseq = b.seq;
+                    vk.gen_slot.start(bseq);
+                    Some((a.handle, b.handle, t, bseq))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((ah, bh, t, bseq)) = gen_job {
+        match vk.generate(ah, bh, t) {
+            Ok(wall_us) => {
+                vk.gen_wall.push(wall_us);
+                vk.gen_slot.finish();
+                let relevant = state.lock().unwrap().ring.finish_generated(bseq);
+                if relevant {
+                    let out = vk.chain.out_image();
+                    if let Err(e) = vk.blit_present(out, SrcKind::Generated, img_idx) {
+                        return SlotOutcome::Failed(format!("present generated: {e}"));
+                    }
+                    state.lock().unwrap().presented_gen += 1;
+                    return SlotOutcome::Ok;
+                }
+                state.lock().unwrap().skipped_gen += 1;
+            }
+            Err(e) => {
+                vk.gen_slot.finish();
+                return SlotOutcome::Failed(format!("generate: {e}"));
+            }
+        }
+    }
+
+    // 2. Frame nyata baru: segera, tanpa menunggu generasi.
+    let new_real: Option<(u64, u64)> = {
+        let st = state.lock().unwrap();
+        st.ring.latest()
+            .filter(|f| f.seq > vk.last_real_seq)
+            .map(|f| (f.handle, f.seq))
+    };
+    if let Some((h, seq)) = new_real {
+        if let Err(e) = vk.import_real(h) {
+            return SlotOutcome::Failed(format!("import real: {e}"));
+        }
+        vk.last_real_seq = seq;
+        if let Some(img) = vk.last_real_import.map(|i| i.image) {
+            if let Err(e) = vk.blit_present(img, SrcKind::FreshImported, img_idx) {
+                return SlotOutcome::Failed(format!("present real: {e}"));
+            }
+            state.lock().unwrap().presented_real += 1;
+            return SlotOutcome::Ok;
+        }
+    }
+
+    // 3. Tidak ada yang baru: present ulang frame nyata terakhir.
+    if let Some(imp) = vk.last_real_import {
+        if let Err(e) = vk.blit_present(imp.image, SrcKind::Repeated, img_idx) {
+            return SlotOutcome::Failed(format!("present repeat: {e}"));
+        }
+        state.lock().unwrap().presented_repeat += 1;
+        return SlotOutcome::Ok;
+    }
+    SlotOutcome::Failed("no frame to present".into())
+}
+
+/// Urutan stop: idle -> panen semua fence (outstanding = gerbang M4) -> mirror
+/// statistik ke state.
+fn finish(vk: &mut EngineVk, state: &Arc<Mutex<EngineState>>, reason: &str, phase: Phase) {
+    unsafe {
+        let _ = vk.chain.ctx.device.device_wait_idle();
+        let mut outstanding = 0i64;
+        for f in &vk.fences {
+            if vk
+                .chain
+                .ctx
+                .device
+                .wait_for_fences(&[*f], true, 2_000_000_000)
+                .is_err()
+            {
+                outstanding += 1;
+            }
+        }
+        let mut st = state.lock().unwrap();
+        st.depth_at_stop = outstanding;
+        st.depth_max = vk.present_queue.depth_max();
+        st.period_ns = vk.period_ns;
+        st.gen_wall_us = std::mem::take(&mut vk.gen_wall);
+        st.phase = phase;
+        st.reason = reason.to_string();
+    }
+}

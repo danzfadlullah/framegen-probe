@@ -19,6 +19,10 @@ static WARP_SPV: &[u8] = include_bytes!("../../app/src/main/cpp/shaders/lsfg_war
 static TILED_SPV: &[u8] = include_bytes!("../../app/src/main/cpp/shaders/lsfg_tiled.spv");
 static DIFF_SPV: &[u8] = include_bytes!("../../app/src/main/cpp/shaders/lsfg_diff.spv");
 
+// Disiplin: satu thread memakai chain pada satu waktu; Task 6 memindahkan
+// Chain ke thread engine (vk handle ash bukan Send otomatis).
+unsafe impl Send for Chain {}
+
 /// Persentil nearest-rank dari vektor waktu µs (port pct vkbench Java-side).
 fn percentile(v: &[i32], q: f64) -> i32 {
     if v.is_empty() {
@@ -340,6 +344,20 @@ impl Chain {
                 t: 0.5,
             })
         }
+    }
+
+    /// Ukuran frame penuh (keluaran chain) — jalur engine blit.
+    pub fn full_w(&self) -> u32 {
+        self.full_w
+    }
+
+    pub fn full_h(&self) -> u32 {
+        self.full_h
+    }
+
+    /// Gambar keluaran chain (720x1600 RGBA16F, layout GENERAL setelah compute).
+    pub fn out_image(&self) -> vk::Image {
+        self.out
     }
 
     fn range() -> vk::ImageSubresourceRange {
@@ -685,6 +703,69 @@ impl Chain {
         }
         let err = self.diff(self.out_sampled, b.view)?;
         Ok((err, times))
+    }
+
+    /// Hasilkan satu frame dari pasangan (A, B) pada waktu t — jalur engine
+    /// (Task 6): barrier impor, tulis descriptor search+warp, rekam, submit
+    /// blocking. Tanpa impor/diff/timing (self-test memakai `run`).
+    pub fn generate_pair(&mut self, a: &ImportedAhb, b: &ImportedAhb, t: f32) -> Result<(), String> {
+        self.t = t;
+        unsafe {
+            let ctx = &self.ctx;
+            // Barrier kedua impor ke SHADER_READ_ONLY (satu submit).
+            ctx.device
+                .reset_command_buffer(ctx.cb, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("vkResetCommandBuffer (gen) ({e:?})"))?;
+            let mut bi = vk::CommandBufferBeginInfo::default();
+            bi.s_type = vk::StructureType::COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT;
+            ctx.device
+                .begin_command_buffer(ctx.cb, &bi)
+                .map_err(|e| format!("vkBeginCommandBuffer (gen) ({e:?})"))?;
+            for imp in [a, b] {
+                let bar = VkContext::image_barrier(
+                    imp.image,
+                    vk::ImageLayout::UNDEFINED,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::SHADER_READ,
+                );
+                ctx.device.cmd_pipeline_barrier(
+                    ctx.cb,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[bar],
+                );
+            }
+            ctx.submit_wait()?;
+
+            // Descriptor: set0 search {A, B, field 1/4}; set1 warp {A, B, out,
+            // dummy, field 1/4} — plan one level r1 (kPlans[3]).
+            self.write_set(
+                self.sets[0],
+                a.view,
+                b.view,
+                self.field_view[1],
+                self.dummy_view,
+                self.dummy_view,
+            );
+            self.write_set(
+                self.sets[1],
+                a.view,
+                b.view,
+                self.out_view,
+                self.dummy_view,
+                self.field_view[1],
+            );
+            self.record_variant(false)?;
+            ctx.submit_wait()?;
+            Ok(())
+        }
     }
 
     /// Satu triple: impor A,B,C; barrier; motion/t terukur; chain + fade;

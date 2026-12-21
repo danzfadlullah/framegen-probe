@@ -31,7 +31,8 @@ pub struct FrameRing {
     have_handle: bool,
     last_stamp_ns: i64,
     have_stamp: bool,
-    interval_target_ns: i64,
+    /// Target interval capture (ns) untuk t_calc; engine mengkalibrasi dari gap.
+    pub interval_target_ns: i64,
     /// seq mundur dari high-water mark (harus 0 di laporan engine).
     pub violations: u64,
     /// handle sama dengan capture sebelumnya (buffer duplikat).

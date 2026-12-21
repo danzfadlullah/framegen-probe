@@ -555,7 +555,7 @@ public class MainActivity extends Activity implements Shizuku.OnRequestPermissio
                 .daemon(true)
                 .processNameSuffix("probe")
                 .debuggable(false)
-                .version(62);
+                .version(63);
     }
 
     private IProbeService bindService(long timeoutMs) throws Exception {
@@ -588,8 +588,25 @@ public class MainActivity extends Activity implements Shizuku.OnRequestPermissio
         connectLatch = null;
         IProbeService s = service;
         if (s == null) {
+            // Diagnosa (v63): peek membedakan dua kegagalan yang dari klien
+            // tampak sama — server tidak pernah menjalankan proses service,
+            // atau proses berjalan tetapi bindernya tidak sampai lewat
+            // relay manager. Bila peek kebetulan mengantarkan binder, pakai.
+            String peek;
+            try {
+                int v = Shizuku.peekUserService(userServiceArgs(), connection);
+                if (service != null && ProbeRunner.CODE_TAG.equals(serviceTag(service))) {
+                    return service;
+                }
+                peek = v == -1
+                        ? "diagnosis: service process NOT running - the Shizuku server never started it (or it died); check the Shizuku app Logs"
+                        : "diagnosis: service process IS running (version " + v
+                                + ") but its binder never reached the app - the manager relay failed";
+            } catch (Throwable t) {
+                peek = "diagnosis: peek failed: " + t;
+            }
             throw new IllegalStateException(
-                    "Shizuku user service did not connect within " + timeoutMs + " ms");
+                    "Shizuku user service did not connect within " + timeoutMs + " ms; " + peek);
         }
         return s;
     }

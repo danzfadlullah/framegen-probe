@@ -1,49 +1,57 @@
+import android.os.IBinder;
+
 package dev.framegen.probe;
 
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.os.IBinder;
+import android.os.ParcelFileDescriptor;
+import android.os.RemoteException;
+import android.util.Log;
+
 /**
- * Runs inside the Shizuku user-service process, not in the app process.
- * Shizuku instantiates this class by name, so keep the package, the name and the
- * no-argument constructor as they are.
+ * Shizuku user-service. Hosts ProbeRunner in the shell/root process and answers AIDL calls.
  */
-public class ProbeService extends IProbeService.Stub {
+public class ProbeService extends Service implements IProbeService {
 
-    @Override
-    public String codeTag() {
-        return ProbeRunner.CODE_TAG;
-    }
+    private static final String TAG = "FrameGenProbe";
 
-    @Override
-    public void destroy() {
-        try {
-            System.exit(0);
-        } catch (Throwable ignored) {
+    private final IProbeService.Stub binder = new IProbeService.Stub() {
+        @Override
+        public String codeTag() {
+            return ProbeRunner.CODE_TAG;
         }
-    }
 
-    @Override
-    public String runQualityTest(int triples, int frames, String libPath) {
-        try {
-            return ProbeRunner.runQualityTest(triples, frames, libPath);
-        } catch (Throwable t) {
-            return "Quality test crashed: " + ProbeRunner.describe(t);
-        }
-    }
-
-    @Override
-    public String runAhbTest(int captures, String libPath) {
-        try {
+        @Override
+        public String runAhbTest(int captures, String libPath) {
             return ProbeRunner.runAhbTest(captures, libPath);
-        } catch (Throwable t) {
-            return "AHB test crashed: " + ProbeRunner.describe(t);
         }
+
+        @Override
+        public String runQualityTest(int triples, int frames, String libPath) {
+            return ProbeRunner.runQualityTest(triples, frames, libPath);
+        }
+
+        @Override
+        public String runOverlayPresentCapture(android.view.Surface surface, int seconds, String libPath) {
+            return ProbeRunner.runOverlayPresentCapture(surface, seconds, libPath);
+        }
+
+        @Override
+        public void destroy() {
+            stopSelf();
+        }
+    };
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return binder;
     }
 
     @Override
-    public String runOverlayPresentCapture(android.view.Surface surface, int seconds, String libPath) {
-        try {
-            return ProbeRunner.runOverlayPresentCapture(surface, seconds, libPath);
-        } catch (Throwable t) {
-            return "Overlay present capture crashed: " + ProbeRunner.describe(t);
-        }
+    public void onCreate() {
+        super.onCreate();
+        Log.i(TAG, "ProbeService created, codeTag=" + ProbeRunner.CODE_TAG);
     }
 }

@@ -117,6 +117,11 @@ public class MainActivity extends Activity implements Shizuku.OnRequestPermissio
         selfTestButton.setOnClickListener(v -> runEngineSelfTest());
         root.addView(selfTestButton);
 
+        Button engineButton = new Button(this);
+        engineButton.setText("Run engine");
+        engineButton.setOnClickListener(v -> runEngine());
+        root.addView(engineButton);
+
         reportView = new TextView(this);
         reportView.setTextSize(11);
         reportView.setTypeface(Typeface.MONOSPACE);
@@ -127,14 +132,24 @@ public class MainActivity extends Activity implements Shizuku.OnRequestPermissio
         root.addView(scroll, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
         setContentView(root);
-        overlayManager = new OverlayManager(this, text -> runOnUiThread(() -> {
-            statusView.setText(text);
-            if (text != null && text.contains("hidden")) {
-                overlayButton.setText("Show overlay");
-            } else if (text != null && text.contains("shown")) {
-                overlayButton.setText("Hide overlay");
+        overlayManager = new OverlayManager(this, new OverlayManager.Callback() {
+            @Override
+            public void onStatus(String text) {
+                runOnUiThread(() -> {
+                    statusView.setText(text);
+                    if (text != null && text.contains("hidden")) {
+                        overlayButton.setText("Show overlay");
+                    } else if (text != null && text.contains("shown")) {
+                        overlayButton.setText("Hide overlay");
+                    }
+                });
             }
-        }));
+
+            @Override
+            public void onStopRequested() {
+                stopEngineQuietly();
+            }
+        });
     }
 
     @Override
@@ -335,6 +350,66 @@ public class MainActivity extends Activity implements Shizuku.OnRequestPermissio
                 reportView.setText(r);
             });
         }, "engine-self-test").start();
+    }
+
+    /** v62: engine run penuh — overlay + startEngine + polling laporan. */
+    private void runEngine() {
+        if (overlayManager == null) return;
+        if (!overlayManager.hasPermission()) {
+            overlayManager.requestPermission(this);
+            statusView.setText("Grant overlay permission first.");
+            return;
+        }
+        if (!overlayManager.isShown()) overlayManager.show();
+        overlayManager.stopDrawing();
+        runOnUiThread(() -> statusView.setText("Engine running... (stop with the overlay button)"));
+        new Thread(() -> {
+            try {
+                Thread.sleep(300);
+            } catch (InterruptedException ignored) {
+            }
+            android.view.Surface s = overlayManager.getSurface();
+            if (s == null) {
+                runOnUiThread(() -> statusView.setText("No surface yet."));
+                return;
+            }
+            String res;
+            final String libPath = getApplicationInfo().nativeLibraryDir + "/libvkbench.so";
+            try {
+                IProbeService svc = bindService(30000);
+                svc.startEngine(s, 30, libPath);
+                // Polling tiap detik sampai done/failed (30 dtk + margin drain).
+                StringBuilder last = new StringBuilder();
+                for (int i = 0; i < 90; i++) {
+                    Thread.sleep(1000);
+                    String r = svc.engineReport();
+                    if (r == null) r = "failed: report null";
+                    last.setLength(0);
+                    last.append(r);
+                    if (r.startsWith("done") || r.startsWith("failed")) break;
+                }
+                res = last.length() == 0 ? "failed: no report" : last.toString();
+            } catch (Throwable t) {
+                res = "Engine run failed: " + ProbeRunner.describe(t);
+            }
+            final String r = res;
+            runOnUiThread(() -> {
+                statusView.setText("Engine run finished.");
+                reportView.setText(r);
+            });
+        }, "engine-run").start();
+    }
+
+    /** Tombol stop overlay: hentikan mesin (async; surface-lost tetap bersih). */
+    private void stopEngineQuietly() {
+        new Thread(() -> {
+            try {
+                IProbeService svc = bindService(10000);
+                svc.stopEngine();
+            } catch (Throwable ignored) {
+                // Mesin mungkin sudah tidak ada; laporan yang menjelaskan.
+            }
+        }, "engine-stop").start();
     }
 
     private void show(StringBuilder log) {

@@ -24,6 +24,9 @@ public class OverlayManager {
 
     public interface Callback {
         void onStatus(String text);
+
+        /** Tombol stop ditekan: hentikan mesin sebelum overlay disembunyikan. */
+        default void onStopRequested() {}
     }
 
     private final Context appContext;
@@ -88,7 +91,12 @@ public class OverlayManager {
         android.widget.FrameLayout stopRoot = new android.widget.FrameLayout(appContext);
         android.widget.Button stopBtn = new android.widget.Button(appContext);
         stopBtn.setText("Stop overlay");
-        stopBtn.setOnClickListener(v -> hide());
+        stopBtn.setOnClickListener(v -> {
+            // Engine berhenti cleaner lewat flag; kalau surface sudah hilang
+            // lebih dulu, mesin berhenti lewat jalur "surface lost" (tetap bersih).
+            if (callback != null) callback.onStopRequested();
+            hide();
+        });
         stopRoot.addView(stopBtn);
         WindowManager.LayoutParams stopLp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,

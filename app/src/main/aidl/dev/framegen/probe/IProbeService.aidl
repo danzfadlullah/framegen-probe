@@ -1,0 +1,36 @@
+package dev.framegen.probe;
+
+/**
+ * Runs inside the Shizuku user-service process (shell uid 2000 when Shizuku was started over
+ * ADB / wireless debugging, uid 0 when started as root).
+ *
+ * v45 keeps one test only: the capture buffer import into Vulkan. runProbe and runPresent are gone
+ * with the probe and presentation pipeline.
+ */
+interface IProbeService {
+    /** Shizuku calls this transaction code to stop the user service. */
+    void destroy() = 16777114;
+
+    /** v12: code tag of the running service (for example "v45"). The app compares it with its own
+     *  tag. A mismatch, or an error from an older service that has no such method, makes the app
+     *  stop the service and start a new one. */
+    String codeTag() = 4;
+
+    /**
+     * v41: captures frames and imports each one into Vulkan as a VkImage, without a copy, then
+     * checks the pixels. captures: how many frames to try. libPath: the native library.
+     */
+    String runAhbTest(int captures, String libPath) = 5;
+
+    /**
+     * v46: captures three frames in a row, builds the middle one from the first and the third with
+     * each chain, compares it with the real middle frame, and times the chain. triples: how many
+     * groups of three. frames: timed submits for the first group.
+     */
+    String runQualityTest(int triples, int frames, String libPath) = 6;
+
+    /**
+     * Presents captured frames to the given Surface for the given number of seconds.
+     */
+    String runOverlayPresentCapture(in Surface surface, int seconds, String libPath) = 7;
+}

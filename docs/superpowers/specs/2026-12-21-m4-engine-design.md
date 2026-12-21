@@ -128,13 +128,14 @@ episode "Fix" 2026-12-21:
 2. **Wrapper Gradle vs AGP tidak kompatibel.** Wrapper = Gradle 8.2; AGP 8.6.1 menuntut
    Gradle ≥ 8.7. `./gradlew` gagal sebelum kompilasi.
 
-Arah perbaikan menunggu satu jawaban pengguna: **pulihkan** atau **pangkas**. Rekomendasi:
-pulihkan, karena commit perbaikannya menyentuh satu berkas saja (MainActivity tidak ikut
+Arah perbaikan — **diputuskan pengguna (2026-12-21): tidak disengaja → pulihkan.**
+Bukti pendukung: commit perbaikannya menyentuh satu berkas saja (MainActivity tidak ikut
 dipangkas), deretan commit adalah episode perbaikan ("Fix truncated ProbeRunner" dkk.),
 APK v61 di `share-site/` jelas di-build sebelum kerusakan, dan daftar regresi dokumen ini
-mempertahankan "Vulkan report" + present v61.
+mempertahankan "Vulkan report" + present v61. Alternatif "pangkas" (mempensiunkan
+entry point + memangkas daftar regresi) ditolak.
 
-**Jika pulihkan (fase 0):**
+Fase 0 (pemulihan):
 - Kembalikan 4 deklarasi + overload `ensureLoaded()` dari `8195334^`, disesuaikan dengan
   penamaan pustaka sekarang (`loadLibrary("vkbench")`, bukan `"probe"`).
 - Naikkan wrapper Gradle ke ≥ 8.7 (8.7 = perubahan minimal untuk AGP 8.6.1; JDK 17 +
@@ -144,11 +145,7 @@ mempertahankan "Vulkan report" + present v61.
   proyek 27.0.12077973 — builder memutuskan: pin NDK 27 via sdkmanager, atau adaptasi
   (detail eksekusi, bukan desain).
 
-**Jika pangkas:** pemanggilan di `MainActivity` dipangkas, daftar regresi dikecilkan
-("Vulkan report" + fallback present-loop hilang), dan dokumen ini dikoreksi karena
-bertentangan dengan tujuannya sendiri.
-
-Wrapper naik ke ≥ 8.7 dalam kedua arah — tanpa itu repo tidak bisa di-build.
+Tanpa wrapper ≥ 8.7 repo tidak bisa di-build dalam arah mana pun.
 
 ## Arsitektur
 

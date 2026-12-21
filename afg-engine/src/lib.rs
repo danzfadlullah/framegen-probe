@@ -6,6 +6,7 @@
 #![allow(deprecated)] // env.get_array_elements — API penggantian belum stabil di 0.22.
 
 pub mod ahb;
+pub mod chain;
 pub mod ffi;
 pub mod ring;
 pub mod selftest;
@@ -122,6 +123,103 @@ pub extern "system" fn Java_dev_framegen_probe_GpuBridge_nativeEngineLastError<'
     unowned_env
         .with_env(move |env| -> jni::errors::Result<_> { env.new_string(&msg) })
         .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// Inisialisasi rantai self-test mode 1. 0 = gagal (lihat nativeEngineLastError).
+#[no_mangle]
+pub extern "system" fn Java_dev_framegen_probe_GpuBridge_nativeEngineChainInit<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    width: jint,
+    height: jint,
+) -> jlong {
+    unowned_env
+        .with_env(|_env| -> jni::errors::Result<jlong> {
+            match chain::Chain::new(width as u32, height as u32) {
+                Ok(c) => {
+                    selftest::set_last_error("");
+                    Ok(Box::into_raw(Box::new(c)) as *mut c_void as jlong)
+                }
+                Err(e) => {
+                    selftest::set_last_error(&e);
+                    Ok(0)
+                }
+            }
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// Satu triple: rantai one level r1 + cross-fade; diff terhadap B.
+/// m = {motion, err_chain, err_fade, t}; cost = {chain_p50, chain_p95,
+/// fade_p50, fade_p95} µs. frames = submit berwaktu (3 pertama dibuang).
+#[no_mangle]
+pub extern "system" fn Java_dev_framegen_probe_GpuBridge_nativeEngineChainRun<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    ctx: jlong,
+    hb_a: JObject<'local>,
+    hb_b: JObject<'local>,
+    hb_c: JObject<'local>,
+    frames: jint,
+    cost: JIntArray<'local>,
+    m: JFloatArray<'local>,
+) -> jint {
+    unowned_env
+        .with_env(|env| -> jni::errors::Result<jint> {
+            if ctx == 0 {
+                selftest::set_last_error("null ctx");
+                return Ok(-1);
+            }
+            let ch = unsafe { &mut *(ctx as *mut chain::Chain) };
+            let raw_env = env.get_raw().cast::<c_void>();
+            let mut bufs = [std::ptr::null_mut::<ffi::AHardwareBuffer>(); 3];
+            for (slot, obj) in bufs.iter_mut().zip([hb_a, hb_b, hb_c].into_iter()) {
+                let p = unsafe {
+                    ffi::AHardwareBuffer_fromHardwareBuffer(raw_env, obj.as_raw().cast::<c_void>())
+                };
+                if p.is_null() {
+                    selftest::set_last_error("AHardwareBuffer_fromHardwareBuffer returned null");
+                    for b in bufs.iter().take_while(|b| !b.is_null()) {
+                        unsafe { ffi::AHardwareBuffer_release(*b) };
+                    }
+                    return Ok(-1);
+                }
+                *slot = p;
+            }
+            let mut cost_buf = [0i32; 4];
+            let mut m_buf = [0f32; 4];
+            let rc = ch.run(bufs[0], bufs[1], bufs[2], frames, &mut cost_buf, &mut m_buf);
+            for b in bufs.iter() {
+                unsafe { ffi::AHardwareBuffer_release(*b) };
+            }
+            if rc != 0 {
+                return Ok(rc);
+            }
+            unsafe {
+                let mut ce =
+                    env.get_array_elements::<jni::sys::jint, _>(&cost, ReleaseMode::CopyBack)?;
+                ce.as_ptr().copy_from_nonoverlapping(cost_buf.as_ptr(), 4);
+                ce.commit()?;
+                let mut me =
+                    env.get_array_elements::<jni::sys::jfloat, _>(&m, ReleaseMode::CopyBack)?;
+                me.as_ptr().copy_from_nonoverlapping(m_buf.as_ptr(), 4);
+                me.commit()?;
+            }
+            Ok(rc)
+        })
+        .resolve::<ThrowRuntimeExAndDefault>()
+}
+
+/// Lepas rantai self-test.
+#[no_mangle]
+pub extern "system" fn Java_dev_framegen_probe_GpuBridge_nativeEngineChainRelease<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    ctx: jlong,
+) {
+    if ctx != 0 {
+        unsafe { drop(Box::from_raw(ctx as *mut chain::Chain)) };
+    }
 }
 
 #[cfg(test)]

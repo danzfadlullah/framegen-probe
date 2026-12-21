@@ -325,6 +325,7 @@ public class MainActivity extends Activity implements Shizuku.OnRequestPermissio
             try {
                 IProbeService svc = bindService(30000);
                 res = svc.runEngineSelfTest(0, AHB_FRAMES, libPath);
+                res += "\n" + svc.runEngineSelfTest(1, QUALITY_TRIPLES, libPath);
             } catch (Throwable t) {
                 res = "Engine self-test failed: " + ProbeRunner.describe(t);
             }

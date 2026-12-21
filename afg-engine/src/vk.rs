@@ -504,6 +504,13 @@ impl VkContext {
             self.device
                 .end_command_buffer(self.cb)
                 .map_err(|e| format!("vkEndCommandBuffer failed ({e:?})"))?;
+        }
+        self.submit_only()
+    }
+
+    /// submit -> wait -> reset fence (command buffer sudah di-end pemanggil).
+    pub fn submit_only(&self) -> Result<(), String> {
+        unsafe {
             let cbs = [self.cb];
             let mut si = vk::SubmitInfo::default();
             si.s_type = vk::StructureType::SUBMIT_INFO;

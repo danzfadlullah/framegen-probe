@@ -47,6 +47,9 @@ pub fn get_props(
 
 /// Gambar impor AHB: VkImage + dedicated memory + view (tanpa salin).
 /// Port dari bagian impor `ahbImport` (vkbench.cpp:1376-1438).
+/// Handle ash bersifat Copy — derive aman (duplikat handle = rujukan yang sama;
+/// destroy hanya boleh dipanggil sekali per handle oleh pemanggil).
+#[derive(Clone, Copy)]
 pub struct ImportedAhb {
     pub image: vk::Image,
     pub mem: vk::DeviceMemory,

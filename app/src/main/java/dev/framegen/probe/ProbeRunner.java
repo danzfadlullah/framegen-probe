@@ -562,8 +562,8 @@ public final class ProbeRunner {
         out.append("Probe process uid: ").append(uid)
                 .append(uid == 2000 ? " (shell)" : uid == 0 ? " (root)" : "").append('\n');
 
-        if (mode != 0) {
-            return out.append("unknown mode (only 0 exists so far).\n").toString();
+        if (mode != 0 && mode != 1) {
+            return out.append("unknown mode (0 = AHB import, 1 = chain quality).\n").toString();
         }
 
         List<String> notes = new ArrayList<>();
@@ -577,6 +577,10 @@ public final class ProbeRunner {
             GpuBridge.ensureEngineLoaded(libDir);
         } catch (Throwable t) {
             return out.append("engine library load failed: ").append(describe(t)).append('\n').toString();
+        }
+
+        if (mode == 1) {
+            return runEngineChainSelfTest(out, count, route);
         }
 
         long ctx = GpuBridge.nativeEngineSelfTestInit();
@@ -650,6 +654,113 @@ public final class ProbeRunner {
             }
         }
         return out.toString();
+    }
+
+    /**
+     * v62: engine self-test mode 1 — paritas kualitas rantai one level r1
+     * versus cross-fade lewat libafg_engine.so (cermin runQualityTest, satu
+     * chain). count = jumlah triple; submit berwaktu tetap 120 (3 pertama
+     * dibuang sebagai pemanasan, port qualRun).
+     */
+    private static String runEngineChainSelfTest(StringBuilder out, int count, Candidate route) {
+        try {
+            long ctx = GpuBridge.nativeEngineChainInit(720, 1600);
+            if (ctx == 0) {
+                return out.append("engine chain init failed: ")
+                        .append(GpuBridge.nativeEngineLastError()).append('\n').toString();
+            }
+            int n = Math.max(1, Math.min(30, count));
+            int timedFrames = 120;
+            int timed = 0;
+            int[] firstCost = new int[4];
+            double motion = 0, tSum = 0, tMin = 1, tMax = 0, errChain = 0, errFade = 0;
+            int ok = 0, failed = 0;
+            String lastError = "";
+            int[] cost = new int[4];
+            float[] m = new float[4];
+            try {
+                for (int i = 0; i < n; i++) {
+                    HardwareBuffer a = null, b = null, c = null;
+                    try {
+                        a = route.capture();
+                        b = route.capture();
+                        c = route.capture();
+                        int rc = GpuBridge.nativeEngineChainRun(ctx, a, b, c,
+                                i == 0 ? timedFrames : 0, cost, m);
+                        if (rc < 0) {
+                            failed++;
+                            lastError = "rc " + rc + ": " + GpuBridge.nativeEngineLastError();
+                            continue;
+                        }
+                        if (i == 0) {
+                            timed = timedFrames;
+                            System.arraycopy(cost, 0, firstCost, 0, 4);
+                        }
+                        motion += m[0];
+                        errChain += m[1];
+                        errFade += m[2];
+                        tSum += m[3];
+                        tMin = Math.min(tMin, m[3]);
+                        tMax = Math.max(tMax, m[3]);
+                        ok++;
+                    } catch (Throwable t) {
+                        failed++;
+                        lastError = describe(t);
+                    } finally {
+                        closeQuietly(a);
+                        closeQuietly(b);
+                        closeQuietly(c);
+                    }
+                }
+            } finally {
+                GpuBridge.nativeEngineChainRelease(ctx);
+            }
+
+            out.append(String.format(Locale.US,
+                    "groups: %d done of %d tried, %d failed; capture in, 720x1600 out%n",
+                    ok, n, failed));
+            if (!lastError.isEmpty()) out.append("last error: ").append(lastError).append('\n');
+            if (ok == 0) return out.append("No group of three frames ran.\n").toString();
+
+            motion /= ok;
+            errChain /= ok;
+            errFade /= ok;
+            out.append(String.format(Locale.US, "scene motion (mean |C-A|): %.4f%n", motion));
+            if (motion < 0.005) {
+                out.append("  the scene hardly moved, so these errors say little. Run again with a\n" +
+                        "  moving video on screen.\n");
+            }
+            out.append(String.format(Locale.US,
+                    "middle frame position t: mean %.2f (%.2f..%.2f), 0.50 is halfway%n",
+                    tSum / ok, tMin, tMax));
+            out.append("mean |generated - real middle|, lower is better; + means more error:\n");
+            double vsFade = errFade > 0 ? (errChain / errFade - 1.0) * 100.0 : 0;
+            out.append(String.format(Locale.US, "  %-34s %.4f  (0%%)%n",
+                    "cross-fade only (no search)", errFade));
+            out.append(String.format(Locale.US, "  %-34s %.4f  (%+.0f%% vs cross-fade)%n",
+                    "one level 1/4 r1 (81 taps)", errChain, vsFade));
+            if (timed > 0) {
+                out.append(String.format(Locale.US, "cost of one chain, %d timed frames:%n",
+                        Math.max(0, timed - 3)));
+                out.append(String.format(Locale.US, "  cross-fade:   wall p50 %.2f p95 %.2f ms%n",
+                        firstCost[2] / 1000.0, firstCost[3] / 1000.0));
+                out.append(String.format(Locale.US, "  one level r1: wall p50 %.2f p95 %.2f ms%n",
+                        firstCost[0] / 1000.0, firstCost[1] / 1000.0));
+            }
+            out.append("VERDICT\n");
+            if (errChain < errFade * 0.9) {
+                out.append(String.format(Locale.US,
+                        "  The search helps: one level r1 beats the cross-fade by more than 10%% (%.0f%%).%n",
+                        -vsFade));
+            } else if (errChain < errFade) {
+                out.append("  The search helps only a little: one level r1 is below cross-fade.\n");
+            } else {
+                out.append("  The chain does not beat the cross-fade on this scene.\n");
+            }
+            return out.toString();
+        } catch (Throwable t) {
+            return out.append("engine chain self-test failed: ").append(describe(t)).append('\n').toString();
+        }
     }
 
     private static void closeQuietly(HardwareBuffer hb) {

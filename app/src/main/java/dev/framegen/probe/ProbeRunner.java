@@ -578,4 +578,77 @@ public final class ProbeRunner {
         Method m = findMethod(target.getClass(), name, args);
         if (m == null) {
             throw new NoSuchMethodException(
-                    target.getClass().getName() + "." + name +
+                    target.getClass().getName() + "." + name + "/" + args.length);
+        }
+        return invokeMethod(m, target, args);
+    }
+
+    private static Object invokeMethod(Method m, Object target, Object... args) throws Exception {
+        m.setAccessible(true);
+        try {
+            return m.invoke(target, args);
+        } catch (InvocationTargetException e) {
+            Throwable c = e.getCause();
+            if (c instanceof Exception) throw (Exception) c;
+            throw new RuntimeException(c == null ? e : c);
+        }
+    }
+
+    private static void tryCall(Object target, String name, Object... args) {
+        try {
+            invoke(target, name, args);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static Method findMethod(Class<?> cls, String name, Object[] args) {
+        for (Method m : cls.getMethods()) {
+            if (!m.getName().equals(name) || m.getParameterCount() != args.length) continue;
+            Class<?>[] p = m.getParameterTypes();
+            boolean fits = true;
+            for (int i = 0; i < p.length; i++) {
+                Object a = args[i];
+                if (a == null) {
+                    if (p[i].isPrimitive()) {
+                        fits = false;
+                        break;
+                    }
+                    continue;
+                }
+                if (!box(p[i]).isInstance(a)) {
+                    fits = false;
+                    break;
+                }
+            }
+            if (fits) return m;
+        }
+        return null;
+    }
+
+    private static Class<?> box(Class<?> c) {
+        if (!c.isPrimitive()) return c;
+        if (c == int.class) return Integer.class;
+        if (c == boolean.class) return Boolean.class;
+        if (c == float.class) return Float.class;
+        if (c == long.class) return Long.class;
+        if (c == double.class) return Double.class;
+        return c;
+    }
+
+    private static Object newInstance(Class<?> cls) throws Exception {
+        Constructor<?> c = cls.getDeclaredConstructor();
+        c.setAccessible(true);
+        return c.newInstance();
+    }
+
+    public static String describe(Throwable t) {
+        Throwable e = t;
+        int guard = 0;
+        while (e.getCause() != null && e.getCause() != e && guard < 6) {
+            e = e.getCause();
+            guard++;
+        }
+        String msg = e.getMessage();
+        return e.getClass().getSimpleName() + (msg == null || msg.isEmpty() ? "" : ": " + msg);
+    }
+}

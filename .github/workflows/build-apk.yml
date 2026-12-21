@@ -70,6 +70,11 @@ jobs:
       - name: Build debug APK
         run: |
           export ANDROID_NDK_HOME="$ANDROID_SDK_ROOT/ndk/$NDK_VERSION"
+          # AGP membuat keystore debug di $HOME/.config/.android; pada image
+          # runner direktori .config kadang ada milik root -> tidak tertulis.
+          # Siapkan kepemilikan sebelum validateSigningDebug.
+          sudo mkdir -p "$HOME/.config/.android"
+          sudo chown -R "$(id -u):$(id -g)" "$HOME/.config"
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
       - name: Upload APK

@@ -13,8 +13,17 @@
 //! 3. Tidak ada yang baru: present ulang frame nyata terakhir (`ulang`).
 //!
 //! In-flight submit dibatasi 2 slot fence; tanpa vkDeviceWaitIdle per frame.
+//! Fence slot di-reset sebelum submit ulang; wait timeout = berhenti bersih.
+//! Command buffer per slot present (tidak pernah me-reset cb submit pending).
 //! Entry point surface/swapchain dimuat manual via proc addr: modul extensions
 //! ash 0.38 privat.
+//!
+//! **Kepemilikan referensi AHB** (review C1): ring memiliki referensi frame
+//! a/b; tidak ada konsumen yang melepas di jalur impor/generasi. Frame
+//! ter-evict masuk `retired` dan hanya thread engine yang melepas (setelah
+//! generasi terkait selesai) atau saat `finish()` menguras ring. Gambar
+//! keluaran chain double buffer; impor nyata lama dihancurkan dua generasi
+//! kemudian (fence slot menjamin pembacaannya selesai).
 
 use std::ffi::{c_void, CStr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -157,10 +166,22 @@ struct EngineVk {
     img_sems: Vec<vk::Semaphore>,
     ren_sems: Vec<vk::Semaphore>,
     fences: Vec<vk::Fence>,
+    /// Command buffer per slot present: reset/record hanya pada slot sendiri,
+    /// sehingga tidak pernah menimpa cb submit slot lain yang masih pending.
+    cbs: [vk::CommandBuffer; 2],
     slot: usize,
+    /// Slot ini pernah di-submit (wait fence dilewati pada pemakaian pertama).
+    slot_submitted: [bool; 2],
+    /// Submit slot ini masih in-flight (fence belum di-wait sejak submit).
+    slot_in_flight: [bool; 2],
     present_queue: PresentQueue,
     gen_slot: GenSlot,
     last_real_import: Option<ImportedAhb>,
+    /// Impor nyata sebelumnya: dihancurkan saat penggantian kedua (barunya),
+    /// setelah fence slot pembacanya pasti lewat (rotasi slot bergantian).
+    prev_real_import: Option<ImportedAhb>,
+    /// Giliran gambar keluaran chain (double buffer).
+    out_idx: usize,
     last_real_seq: u64,
     real_w: i32,
     real_h: i32,
@@ -476,6 +497,25 @@ impl EngineVk {
                 );
             }
 
+            // Satu command buffer per slot present (I1: cb bersama lintas-slot
+            // = reset submit pending). Pool sama; bebas bersama pool (dibebaskan
+            // destroy_command_pool di VkContext::drop).
+            let mut cbs = [vk::CommandBuffer::null(); 2];
+            for cb in cbs.iter_mut() {
+                let mut cai = vk::CommandBufferAllocateInfo::default();
+                cai.s_type = vk::StructureType::COMMAND_BUFFER_ALLOCATE_INFO;
+                cai.command_pool = ctx.pool;
+                cai.level = vk::CommandBufferLevel::PRIMARY;
+                cai.command_buffer_count = 1;
+                *cb = ctx
+                    .device
+                    .allocate_command_buffers(&cai)
+                    .map_err(|e| format!("vkAllocateCommandBuffers (slot) failed ({e:?})"))?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| "no command buffer".to_string())?;
+            }
+
             Ok(Self {
                 chain,
                 surface,
@@ -485,10 +525,15 @@ impl EngineVk {
                 img_sems,
                 ren_sems,
                 fences,
+                cbs,
                 slot: 0,
+                slot_submitted: [false; 2],
+                slot_in_flight: [false; 2],
                 present_queue: PresentQueue::new(),
                 gen_slot: GenSlot::new(),
                 last_real_import: None,
+                prev_real_import: None,
+                out_idx: 0,
                 last_real_seq: 0,
                 real_w: 0,
                 real_h: 0,
@@ -505,61 +550,66 @@ impl EngineVk {
     }
 
     /// Impor frame nyata (TRANSFER_SRC) dan jadikan frame ulang terakhir.
-    /// Melepas referensi AHB (impor memegang memorinya sendiri).
+    /// Referensi AHB TIDAK dilepas di sini: ring tetap memilikinya sampai
+    /// frame ter-evict/drain (kepemilikan C1) — import memegang memori
+    /// selama VkImage hidup.
+    ///
+    /// Penghancuran impor lama ditunda satu generasi: `last` -> `prev`, dan
+    /// `prev` yang lama baru dihancurkan sekarang. Aman karena pengganti
+    /// terjadi pada slot yang bergantian: fence slot ini (sudah di-wait di
+    /// awal slot) menjamin blit dua present lalu — pembaca `prev` lama —
+    /// sudah selesai.
     fn import_real(&mut self, handle: u64) -> Result<(), String> {
-        unsafe {
-            let buf = handle as *mut ffi::AHardwareBuffer;
-            let d = ahb::describe(buf);
-            let (fmt, alloc, bits, _ext) = ahb::get_props(&self.chain.ctx, buf)?;
-            let imp = ahb::import_image(
-                &self.chain.ctx,
-                buf,
-                fmt,
-                &d,
-                alloc,
-                bits,
-                vk::ImageUsageFlags::TRANSFER_SRC,
-            )?;
-            ffi::AHardwareBuffer_release(buf);
-            self.real_w = d.width as i32;
-            self.real_h = d.height as i32;
-            if let Some(old) = self.last_real_import.replace(imp) {
-                ahb::destroy_imported(&self.chain.ctx, old);
+        let buf = handle as *mut ffi::AHardwareBuffer;
+        let d = ahb::describe(buf);
+        let (fmt, alloc, bits, _ext) = ahb::get_props(&self.chain.ctx, buf)?;
+        let imp = ahb::import_image(
+            &self.chain.ctx,
+            buf,
+            fmt,
+            &d,
+            alloc,
+            bits,
+            vk::ImageUsageFlags::TRANSFER_SRC,
+        )?;
+        self.real_w = d.width as i32;
+        self.real_h = d.height as i32;
+        if let Some(old) = self.last_real_import.replace(imp) {
+            if let Some(prev) = self.prev_real_import.replace(old) {
+                ahb::destroy_imported(&self.chain.ctx, prev);
             }
-            Ok(())
         }
+        Ok(())
     }
 
-    /// Generasi blocking: impor A+B (SAMPLED), generate_pair, cleanup.
-    /// Mengembalikan wall µs. Melepas referensi AHB keduanya.
-    fn generate(&mut self, ah: u64, bh: u64, t: f32) -> Result<i64, String> {
-        unsafe {
-            let ba = ah as *mut ffi::AHardwareBuffer;
-            let bb = bh as *mut ffi::AHardwareBuffer;
-            let t0 = Instant::now();
-            let da = ahb::describe(ba);
-            let db = ahb::describe(bb);
-            let (fa, alloc_a, bits_a, _e1) = ahb::get_props(&self.chain.ctx, ba)?;
-            let (fb, alloc_b, bits_b, _e2) = ahb::get_props(&self.chain.ctx, bb)?;
-            let imp_a = ahb::import_image(
-                &self.chain.ctx, ba, fa, &da, alloc_a, bits_a, vk::ImageUsageFlags::SAMPLED,
-            )?;
-            let imp_b =
-                match ahb::import_image(&self.chain.ctx, bb, fb, &db, alloc_b, bits_b, vk::ImageUsageFlags::SAMPLED) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        ahb::destroy_imported(&self.chain.ctx, imp_a);
-                        return Err(e);
-                    }
-                };
-            let r = self.chain.generate_pair(&imp_a, &imp_b, t);
-            ahb::destroy_imported(&self.chain.ctx, imp_a);
-            ahb::destroy_imported(&self.chain.ctx, imp_b);
-            ffi::AHardwareBuffer_release(ba);
-            ffi::AHardwareBuffer_release(bb);
-            r?;
-            Ok(t0.elapsed().as_micros() as i64)
-        }
+    /// Generasi blocking: impor A+B (SAMPLED), generate_pair ke gambar keluaran
+    /// bergantian, cleanup impor. Mengembalikan wall µs. Referensi AHB A/B
+    /// TIDAK dilepas di sini (kepemilikan ring/C1): import di bawah memegang
+    /// memori selama generasi; pelepasan terjadi saat evict/drain.
+    fn generate(&mut self, ah: u64, bh: u64, t: f32, out_idx: usize) -> Result<i64, String> {
+        let ba = ah as *mut ffi::AHardwareBuffer;
+        let bb = bh as *mut ffi::AHardwareBuffer;
+        let t0 = Instant::now();
+        let da = ahb::describe(ba);
+        let db = ahb::describe(bb);
+        let (fa, alloc_a, bits_a, _e1) = ahb::get_props(&self.chain.ctx, ba)?;
+        let (fb, alloc_b, bits_b, _e2) = ahb::get_props(&self.chain.ctx, bb)?;
+        let imp_a = ahb::import_image(
+            &self.chain.ctx, ba, fa, &da, alloc_a, bits_a, vk::ImageUsageFlags::SAMPLED,
+        )?;
+        let imp_b =
+            match ahb::import_image(&self.chain.ctx, bb, fb, &db, alloc_b, bits_b, vk::ImageUsageFlags::SAMPLED) {
+                Ok(v) => v,
+                Err(e) => {
+                    ahb::destroy_imported(&self.chain.ctx, imp_a);
+                    return Err(e);
+                }
+            };
+        let r = self.chain.generate_pair(&imp_a, &imp_b, t, out_idx);
+        ahb::destroy_imported(&self.chain.ctx, imp_a);
+        ahb::destroy_imported(&self.chain.ctx, imp_b);
+        r?;
+        Ok(t0.elapsed().as_micros() as i64)
     }
 
     /// Blit `src` ke swap image `img_idx` + submit + present pada slot saat ini.
@@ -567,14 +617,15 @@ impl EngineVk {
         unsafe {
             let ctx = &self.chain.ctx;
             let slot = self.slot;
+            let cb = self.cbs[slot];
             ctx.device
-                .reset_command_buffer(ctx.cb, vk::CommandBufferResetFlags::empty())
+                .reset_command_buffer(cb, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| format!("vkResetCommandBuffer (present) ({e:?})"))?;
             let mut bi = vk::CommandBufferBeginInfo::default();
             bi.s_type = vk::StructureType::COMMAND_BUFFER_BEGIN_INFO;
             bi.flags = vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT;
             ctx.device
-                .begin_command_buffer(ctx.cb, &bi)
+                .begin_command_buffer(cb, &bi)
                 .map_err(|e| format!("vkBeginCommandBuffer (present) ({e:?})"))?;
 
             let transfer_stage = vk::PipelineStageFlags::TRANSFER;
@@ -590,7 +641,7 @@ impl EngineVk {
                         vk::AccessFlags::TRANSFER_READ,
                     );
                     ctx.device.cmd_pipeline_barrier(
-                        ctx.cb,
+                        cb,
                         vk::PipelineStageFlags::TOP_OF_PIPE,
                         transfer_stage,
                         vk::DependencyFlags::empty(),
@@ -610,7 +661,7 @@ impl EngineVk {
                         vk::AccessFlags::TRANSFER_READ,
                     );
                     ctx.device.cmd_pipeline_barrier(
-                        ctx.cb,
+                        cb,
                         vk::PipelineStageFlags::COMPUTE_SHADER,
                         transfer_stage,
                         vk::DependencyFlags::empty(),
@@ -633,7 +684,7 @@ impl EngineVk {
                 vk::AccessFlags::TRANSFER_WRITE,
             );
             ctx.device.cmd_pipeline_barrier(
-                ctx.cb,
+                cb,
                 vk::PipelineStageFlags::TOP_OF_PIPE,
                 transfer_stage,
                 vk::DependencyFlags::empty(),
@@ -667,7 +718,7 @@ impl EngineVk {
                 },
             ];
             ctx.device.cmd_blit_image(
-                ctx.cb,
+                cb,
                 src,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 dst,
@@ -686,7 +737,7 @@ impl EngineVk {
                 vk::AccessFlags::empty(),
             );
             ctx.device.cmd_pipeline_barrier(
-                ctx.cb,
+                cb,
                 transfer_stage,
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                 vk::DependencyFlags::empty(),
@@ -706,7 +757,7 @@ impl EngineVk {
                     vk::AccessFlags::SHADER_WRITE,
                 );
                 ctx.device.cmd_pipeline_barrier(
-                    ctx.cb,
+                    cb,
                     transfer_stage,
                     vk::PipelineStageFlags::COMPUTE_SHADER,
                     vk::DependencyFlags::empty(),
@@ -717,7 +768,7 @@ impl EngineVk {
             }
 
             ctx.device
-                .end_command_buffer(ctx.cb)
+                .end_command_buffer(cb)
                 .map_err(|e| format!("vkEndCommandBuffer (present) ({e:?})"))?;
 
             let mut si = vk::SubmitInfo::default();
@@ -727,12 +778,14 @@ impl EngineVk {
             let stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
             si.p_wait_dst_stage_mask = &stage;
             si.command_buffer_count = 1;
-            si.p_command_buffers = &ctx.cb;
+            si.p_command_buffers = &cb;
             si.signal_semaphore_count = 1;
             si.p_signal_semaphores = &self.ren_sems[slot];
             ctx.device
                 .queue_submit(ctx.queue, &[si], self.fences[slot])
                 .map_err(|e| format!("vkQueueSubmit (present) failed ({e:?})"))?;
+            self.slot_submitted[slot] = true;
+            self.slot_in_flight[slot] = true;
 
             let mut pi = vk::PresentInfoKHR::default();
             pi.s_type = vk::StructureType::PRESENT_INFO_KHR;
@@ -771,6 +824,9 @@ impl Drop for EngineVk {
             if let Some(imp) = self.last_real_import.take() {
                 ahb::destroy_imported(ctx, imp);
             }
+            if let Some(imp) = self.prev_real_import.take() {
+                ahb::destroy_imported(ctx, imp);
+            }
         }
     }
 }
@@ -790,7 +846,41 @@ fn map_stamp(anchor_r0: Instant, anchor_j0: i64, stamp: i64) -> Instant {
     anchor_r0 + Duration::from_nanos(delta)
 }
 
+/// Lepas referensi AHB frame retired (kepemilikan engine — lihat ring.rs).
+/// Dipanggil thread mesin hanya setelah generasi terkait selesai: impor
+/// mereka sudah hancur, dan frame retired tidak lagi terjangkau import
+/// mendatang (bukan bagian a/b ring).
+fn release_retired(state: &Arc<Mutex<EngineState>>) {
+    let retired = state.lock().unwrap().ring.take_retired();
+    for f in retired {
+        unsafe { ffi::AHardwareBuffer_release(f.handle as *mut ffi::AHardwareBuffer) };
+    }
+}
+
+/// Pembungkus thread mesin: panic apa pun (lock poison, bug) tidak boleh
+/// meninggalkan fase `Running` selamanya — state selalu berujung (I4).
 fn engine_loop(
+    vk: EngineVk,
+    state: Arc<Mutex<EngineState>>,
+    stop: Arc<AtomicBool>,
+    duration: Duration,
+    start: Instant,
+    j0_ns: i64,
+) {
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine_loop_inner(vk, state.clone(), stop, duration, start, j0_ns)
+    }));
+    if res.is_err() {
+        let mut st = match state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        st.phase = Phase::Failed;
+        st.reason = "engine thread panicked".to_string();
+    }
+}
+
+fn engine_loop_inner(
     vk: EngineVk,
     state: Arc<Mutex<EngineState>>,
     stop: Arc<AtomicBool>,
@@ -806,8 +896,12 @@ fn engine_loop(
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    if stop.load(Ordering::SeqCst) || start.elapsed() >= duration {
+    if stop.load(Ordering::SeqCst) {
         finish(&mut vk, &state, "stopped before first frame", Phase::Done, start, duration);
+        return;
+    }
+    if start.elapsed() >= duration {
+        finish(&mut vk, &state, "duration reached before first frame", Phase::Done, start, duration);
         return;
     }
     while !stop.load(Ordering::SeqCst) && start.elapsed() < duration {
@@ -834,17 +928,28 @@ fn engine_slot(
     j0_ns: i64,
 ) -> SlotOutcome {
     // Rotasi slot; tunggu fence submit sebelumnya (panen kedalaman).
+    // Slot yang belum pernah di-submit melewati wait (fence baru = unsignaled;
+    // menunggu akan stall). Wait sukses -> reset fence (C2: submit pada fence
+    // signaled itu invalid). Wait timeout = berhenti bersih (I3): submit pada
+    // fence yang masih pending adalah UB, bukan jalur lanjut.
     vk.slot = (vk.slot + 1) % 2;
     let slot = vk.slot;
-    unsafe {
-        let signaled = vk
-            .chain
-            .ctx
-            .device
-            .wait_for_fences(&[vk.fences[slot]], true, 200_000_000)
-            .is_ok();
-        if signaled {
-            vk.present_queue.reap();
+    if vk.slot_submitted[slot] {
+        let wr = unsafe {
+            vk.chain
+                .ctx
+                .device
+                .wait_for_fences(&[vk.fences[slot]], true, 200_000_000)
+        };
+        match wr {
+            Ok(()) => {
+                vk.present_queue.reap();
+                if let Err(e) = unsafe { vk.chain.ctx.device.reset_fences(&[vk.fences[slot]]) } {
+                    return SlotOutcome::Failed(format!("reset fence ({e:?})"));
+                }
+                vk.slot_in_flight[slot] = false;
+            }
+            Err(e) => return SlotOutcome::Failed(format!("fence wait timeout ({e:?})")),
         }
     }
 
@@ -911,13 +1016,20 @@ fn engine_slot(
         }
     };
     if let Some((ah, bh, t, bseq, bstamp)) = gen_job {
-        match vk.generate(ah, bh, t) {
+        // Gilir gambar keluaran (double buffer): generasi N dan N+1 menulis
+        // gambar berbeda, blit pending tidak pernah dibaca saat ditimpa.
+        let out_idx = vk.out_idx;
+        vk.out_idx ^= 1;
+        match vk.generate(ah, bh, t, out_idx) {
             Ok(wall_us) => {
                 vk.gen_wall.push(wall_us);
                 vk.gen_slot.finish();
+                // Lepas referensi frame retired (evict saat generasi; impor
+                // mereka sudah hancur — aman dilepas sekarang).
+                release_retired(state);
                 let relevant = state.lock().unwrap().ring.finish_generated(bseq);
                 if relevant {
-                    let out = vk.chain.out_image();
+                    let out = vk.chain.out_image(out_idx);
                     if let Err(e) = vk.blit_present(out, SrcKind::Generated, img_idx) {
                         return SlotOutcome::Failed(format!("present generated: {e}"));
                     }
@@ -972,8 +1084,12 @@ fn engine_slot(
     SlotOutcome::Failed("no frame to present".into())
 }
 
-/// Urutan stop: idle -> panen semua fence (outstanding = gerbang M4) -> mirror
-/// statistik ke state.
+/// Urutan stop: beri antrean kesempatan selesai (wait fence in-flight, batas
+/// 2 dtk — submit normal selesai < 1 vsync; yang lewat batas = tersangkut
+/// sungguhan) -> hitung outstanding (gerbang M4: tidak ada frame tertinggal;
+/// tidak tautologi karena fence macet/lost terdeteksi di sini, bukan selalu 0
+/// seperti menghitung setelah `wait_idle`) -> idle -> uras ring (lepas semua
+/// referensi AHB) -> mirror statistik ke state.
 fn finish(
     vk: &mut EngineVk,
     state: &Arc<Mutex<EngineState>>,
@@ -982,20 +1098,37 @@ fn finish(
     start: Instant,
     duration: Duration,
 ) {
-    unsafe {
-        let _ = vk.chain.ctx.device.device_wait_idle();
-        let mut outstanding = 0i64;
-        for f in &vk.fences {
-            if vk
-                .chain
-                .ctx
-                .device
-                .wait_for_fences(&[*f], true, 2_000_000_000)
-                .is_err()
-            {
-                outstanding += 1;
+    let outstanding = unsafe {
+        for s in 0..2 {
+            if vk.slot_in_flight[s] {
+                let _ = vk
+                    .chain
+                    .ctx
+                    .device
+                    .wait_for_fences(&[vk.fences[s]], true, 2_000_000_000);
             }
         }
+        (0..2)
+            .filter(|s| {
+                vk.slot_in_flight[*s]
+                    && vk.chain
+                        .ctx
+                        .device
+                        .wait_for_fences(&[vk.fences[*s]], true, 0)
+                        .is_err()
+            })
+            .count() as i64
+    };
+    unsafe {
+        let _ = vk.chain.ctx.device.device_wait_idle();
+    }
+    // Uras kepemilikan ring: a, b, retired. Aman setelah wait_idle — tidak ada
+    // impor yang masih membaca memori frame.
+    let leftover = state.lock().unwrap().ring.drain();
+    for f in leftover {
+        unsafe { ffi::AHardwareBuffer_release(f.handle as *mut ffi::AHardwareBuffer) };
+    }
+    {
         let mut st = state.lock().unwrap();
         st.depth_at_stop = outstanding;
         st.depth_max = vk.present_queue.depth_max();

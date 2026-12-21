@@ -54,6 +54,12 @@ pub struct Chain {
     out_view: vk::ImageView,
     /// View kedua dari gambar yang sama, agar pass diff bisa me-sample hasilnya.
     out_sampled: vk::ImageView,
+    /// Keluaran kedua (double buffer sesuai spec): generasi N dan N+1 menulis
+    /// gambar bergantian, sehingga blit present yang masih di antrean (<= 2
+    /// slot fence) tidak pernah membaca gambar yang sedang ditimpa.
+    out2: vk::Image,
+    out2_mem: vk::DeviceMemory,
+    out2_view: vk::ImageView,
     dummy: vk::Image,
     dummy_mem: vk::DeviceMemory,
     dummy_view: vk::ImageView,
@@ -173,6 +179,8 @@ impl Chain {
             let (out, out_mem, out_view) =
                 Self::qual_image(&ctx, full_w, full_h, vk::Format::R16G16B16A16_SFLOAT, frame_use)?;
             let out_sampled = Self::image_view(&ctx, out, vk::Format::R16G16B16A16_SFLOAT)?;
+            let (out2, out2_mem, out2_view) =
+                Self::qual_image(&ctx, full_w, full_h, vk::Format::R16G16B16A16_SFLOAT, frame_use)?;
             let dummy_use = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
             let (dummy, dummy_mem, dummy_view) =
                 Self::qual_image(&ctx, 1, 1, vk::Format::R16G16B16A16_SFLOAT, dummy_use)?;
@@ -287,6 +295,7 @@ impl Chain {
                 &[b],
             );
             for img in std::iter::once(&out)
+                .chain(std::iter::once(&out2))
                 .chain(field.iter())
                 .chain(std::iter::once(&diff_img))
             {
@@ -329,6 +338,9 @@ impl Chain {
                 out_mem,
                 out_view,
                 out_sampled,
+                out2,
+                out2_mem,
+                out2_view,
                 dummy,
                 dummy_mem,
                 dummy_view,
@@ -355,9 +367,14 @@ impl Chain {
         self.full_h
     }
 
-    /// Gambar keluaran chain (720x1600 RGBA16F, layout GENERAL setelah compute).
-    pub fn out_image(&self) -> vk::Image {
-        self.out
+    /// Gambar keluaran chain ke-`idx` (720x1600 RGBA16F, layout GENERAL setelah
+    /// compute). Double buffer: engine menggilir idx per generasi.
+    pub fn out_image(&self, idx: usize) -> vk::Image {
+        if idx == 0 {
+            self.out
+        } else {
+            self.out2
+        }
     }
 
     fn range() -> vk::ImageSubresourceRange {
@@ -708,7 +725,13 @@ impl Chain {
     /// Hasilkan satu frame dari pasangan (A, B) pada waktu t — jalur engine
     /// (Task 6): barrier impor, tulis descriptor search+warp, rekam, submit
     /// blocking. Tanpa impor/diff/timing (self-test memakai `run`).
-    pub fn generate_pair(&mut self, a: &ImportedAhb, b: &ImportedAhb, t: f32) -> Result<(), String> {
+    pub fn generate_pair(
+        &mut self,
+        a: &ImportedAhb,
+        b: &ImportedAhb,
+        t: f32,
+        out_idx: usize,
+    ) -> Result<(), String> {
         self.t = t;
         unsafe {
             let ctx = &self.ctx;
@@ -754,11 +777,12 @@ impl Chain {
                 self.dummy_view,
                 self.dummy_view,
             );
+            let out_view = if out_idx == 0 { self.out_view } else { self.out2_view };
             self.write_set(
                 self.sets[1],
                 a.view,
                 b.view,
-                self.out_view,
+                out_view,
                 self.dummy_view,
                 self.field_view[1],
             );
@@ -953,6 +977,9 @@ impl Drop for Chain {
             let _ = ctx.device.destroy_image_view(self.out_view, None);
             let _ = ctx.device.destroy_image(self.out, None);
             let _ = ctx.device.free_memory(self.out_mem, None);
+            let _ = ctx.device.destroy_image_view(self.out2_view, None);
+            let _ = ctx.device.destroy_image(self.out2, None);
+            let _ = ctx.device.free_memory(self.out2_mem, None);
             let _ = ctx.device.destroy_image_view(self.dummy_view, None);
             let _ = ctx.device.destroy_image(self.dummy, None);
             let _ = ctx.device.free_memory(self.dummy_mem, None);

@@ -20,11 +20,26 @@ pub enum Action {
     DroppedFull,
 }
 
+/// Batas frame `retired` (menunggu pelepasan engine). Overflow = referensi
+/// bocor (dihitung `retired_overflow`) — lebih baik bocor terhitung daripada
+/// use-after-free.
+pub const RETIRED_MAX: usize = 16;
+
 /// Ring dua frame nyata terbaru + penanda generasi sedang jalan + statistik.
+///
+/// **Kepemilikan referensi AHB:** ring memiliki referensi frame di `a`/`b`
+/// (diakuisisi saat push JNI). Ring tidak pernah melepas; frame ter-evict
+/// pindah ke `retired` dan hanya thread engine yang melepasnya (setelah
+/// generasi terkait selesai — importnya memegang memori selama generasi) atau
+/// saat `drain()` (mesin selesai). Dengan begitu setiap handle rilis tepat
+/// sekali dan tidak pernah di-import setelah referensinya lepas.
 pub struct FrameRing {
     a: Option<Frame>,
     b: Option<Frame>,
     generating: Option<(Frame, Frame)>,
+    retired: Vec<Frame>,
+    /// Evict melewati `RETIRED_MAX`: referensi bocor (statistik jujur).
+    pub retired_overflow: u64,
     last_seq: u64,
     have_seq: bool,
     last_handle: u64,
@@ -52,6 +67,8 @@ impl FrameRing {
             a: None,
             b: None,
             generating: None,
+            retired: Vec::new(),
+            retired_overflow: 0,
             last_seq: 0,
             have_seq: false,
             last_handle: 0,
@@ -102,20 +119,53 @@ impl FrameRing {
             seq,
         };
         match (self.a, self.b) {
-            (Some(_), Some(_)) => {
-                self.a = self.b;
+            (Some(old), Some(b)) => {
+                // Evict: referensi TIDAK dilepas di sini — frame pindah ke
+                // `retired`; engine yang melepas (lihat modul doc).
+                self.retire(old);
+                self.a = Some(b);
                 self.b = Some(frame);
                 Action::ReplacedOlder
             }
-            (Some(_), None) => {
+            (Some(_), None) | (None, Some(_)) => {
                 self.b = Some(frame);
                 Action::Stored
             }
-            _ => {
+            (None, None) => {
                 self.a = Some(frame);
                 Action::Stored
             }
         }
+    }
+
+    fn retire(&mut self, frame: Frame) {
+        if self.retired.len() < RETIRED_MAX {
+            self.retired.push(frame);
+        } else {
+            self.retired_overflow += 1;
+        }
+    }
+
+    /// Handle yang menunggu pelepasan engine (tes + diagnosis).
+    pub fn retired_handles(&self) -> Vec<u64> {
+        self.retired.iter().map(|f| f.handle).collect()
+    }
+
+    /// Ambil semua frame retired (kepemilikan pindah ke pemanggil — engine
+    /// melepas referensinya setelah generasi terkait selesai).
+    pub fn take_retired(&mut self) -> Vec<Frame> {
+        std::mem::take(&mut self.retired)
+    }
+
+    /// Kuras sisa kepemilikan saat mesin selesai: `a`, `b`, dan retired.
+    /// Dipanggil engine hanya setelah `device_wait_idle` — tidak ada import
+    /// yang masih membaca memori frame.
+    pub fn drain(&mut self) -> Vec<Frame> {
+        let mut out = Vec::with_capacity(self.retired.len() + 2);
+        out.extend(self.retired.drain(..));
+        out.extend(self.a.take());
+        out.extend(self.b.take());
+        out
     }
 
     /// Frame terbaru (B bila ada, selain itu A) — laporan dan test.
@@ -303,5 +353,120 @@ mod tests {
         q.reap();
         assert_eq!(q.depth(), 0);
         assert_eq!(q.depth_max(), 3);
+    }
+
+    // ---- Kepemilikan referensi AHB (review C1): ring tidak pernah melepas;
+    // frame ter-evict masuk `retired` (engine yang melepas), drain menguras
+    // semua saat selesai. Setiap handle rilis tepat sekali. ----
+
+    // 8. push ketiga meng-evict A -> retired; pasangan tetap dua terbaru.
+    #[test]
+    fn test_push_retires_evicted() {
+        let mut r = FrameRing::new(1_000_000);
+        r.push(1, 0, 1);
+        r.push(2, 1_000, 2);
+        let act = r.push(3, 2_000, 3);
+        assert_eq!(act, Action::ReplacedOlder);
+        assert_eq!(r.retired_handles(), vec![1]);
+        let (a, b) = r.take_pair().expect("pasangan (2,3)");
+        assert_eq!((a.handle, b.handle), (2, 3));
+        // take_pair tidak menghapus a/b — pasangan berikutnya (B,C) masih mungkin.
+        assert_eq!(r.latest().map(|f| f.handle), Some(3));
+    }
+
+    // 9. drain mengembalikan semua handle (a, b, retired) tepat sekali; ring
+    // kosong sesudahnya.
+    #[test]
+    fn test_drain_returns_all_handles_once() {
+        let mut r = FrameRing::new(1_000_000);
+        r.push(1, 0, 1);
+        r.push(2, 1_000, 2);
+        r.push(3, 2_000, 3); // evict 1 -> retired
+        let mut drained: Vec<u64> = r.drain().iter().map(|f| f.handle).collect();
+        drained.sort_unstable();
+        assert_eq!(drained, vec![1, 2, 3]);
+        assert!(r.latest().is_none());
+        assert!(r.take_pair().is_none());
+        assert!(r.drain().is_empty());
+    }
+
+    // 10. overflow retired dihitung, tidak panic; drain tetap menguras yang ada.
+    #[test]
+    fn test_retired_overflow_counted() {
+        let mut r = FrameRing::new(1_000_000);
+        for i in 0..(RETIRED_MAX + 5) {
+            r.push(i as u64 + 1, i as i64 * 1_000, i as u64 + 1);
+        }
+        assert_eq!(r.retired_handles().len(), RETIRED_MAX);
+        assert!(r.retired_overflow >= 1);
+        let all: Vec<u64> = r.drain().iter().map(|f| f.handle).collect();
+        assert_eq!(all.len(), RETIRED_MAX + 2);
+    }
+
+    // 11. simulasi siklus penuh dengan ledger rilis: capture 1..5 dengan dua
+    // generasi, termasuk evict framesi yang sedang generasi (race device).
+    // Invarian: setiap akuisisi rilis tepat sekali.
+    #[test]
+    fn test_lifecycle_releases_each_handle_once() {
+        let mut r = FrameRing::new(1_000_000);
+        let mut acquired: Vec<u64> = Vec::new();
+        let mut released: Vec<u64> = Vec::new();
+        let mut stamp = 0i64;
+        let mut seq = 0u64;
+        macro_rules! cap {
+            ($h:expr) => {{
+                seq += 1;
+                stamp += 33_000;
+                acquired.push($h);
+                r.push($h, stamp, seq);
+            }};
+        }
+        macro_rules! release_retired {
+            () => {{
+                for f in r.take_retired() {
+                    released.push(f.handle);
+                }
+            }};
+        }
+
+        cap!(11);
+        cap!(12);
+        // Slot: generasi (11,12) — import terjadi di engine, ring pegang refs.
+        let pair = r.take_pair().expect("pair 1");
+        assert_eq!((pair.0.handle, pair.1.handle), (11, 12));
+        cap!(13); // evict 11 saat generasi in-flight -> retired (ref utuh)
+        release_retired!(); // generasi selesai: import hancur -> 11 rilis
+        // 13 lebih baru dari B pasangan -> generasi terlambat = skipped (spec).
+        assert!(!r.finish_generated(pair.1.seq));
+
+        // Slot: pasangan berikutnya (12,13) — pasangan bertumpuk sesuai spec;
+        // generasi selesai sebelum capture berikutnya -> relevan.
+        let pair2 = r.take_pair().expect("pair 2");
+        assert_eq!((pair2.0.handle, pair2.1.handle), (12, 13));
+        assert!(r.finish_generated(pair2.1.seq));
+
+        cap!(14); // evict 12 (generasi sudah selesai) -> retired
+        release_retired!();
+
+        // Slot: pasangan (13,14) relevan; lalu capture 15 meng-evict 13.
+        let pair3 = r.take_pair().expect("pair 3");
+        assert_eq!((pair3.0.handle, pair3.1.handle), (13, 14));
+        assert!(r.finish_generated(pair3.1.seq));
+        cap!(15);
+        release_retired!();
+
+        // Mesin berhenti: kuras sisa ring (a=14, b=15).
+        for f in r.drain() {
+            released.push(f.handle);
+        }
+
+        assert_eq!(acquired.len(), released.len());
+        for h in &acquired {
+            assert_eq!(
+                released.iter().filter(|x| **x == *h).count(),
+                1,
+                "handle {h} harus rilis tepat sekali"
+            );
+        }
     }
 }

@@ -33,4 +33,11 @@ interface IProbeService {
      * Presents captured frames to the given Surface for the given number of seconds.
      */
     String runOverlayPresentCapture(in Surface surface, int seconds, String libPath) = 7;
+
+    /**
+     * v62: engine self-test through libafg_engine.so. mode 0 = AHB import check
+     * (mirror of runAhbTest). captures: how many frames to try. libPath: the native
+     * library path (libvkbench.so); libafg_engine.so is loaded from the same directory.
+     */
+    String runEngineSelfTest(int mode, int count, String libPath) = 8;
 }

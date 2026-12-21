@@ -112,6 +112,11 @@ public class MainActivity extends Activity implements Shizuku.OnRequestPermissio
         presentButton.setOnClickListener(v -> runPresentTest());
         root.addView(presentButton);
 
+        Button selfTestButton = new Button(this);
+        selfTestButton.setText("Engine self-test");
+        selfTestButton.setOnClickListener(v -> runEngineSelfTest());
+        root.addView(selfTestButton);
+
         reportView = new TextView(this);
         reportView.setTextSize(11);
         reportView.setTypeface(Typeface.MONOSPACE);
@@ -309,6 +314,26 @@ public class MainActivity extends Activity implements Shizuku.OnRequestPermissio
             final String r = res;
             runOnUiThread(() -> statusView.setText(r));
         }, "present-test").start();
+    }
+
+    /** v62: engine self-test mode 0 (AHB import through libafg_engine.so). */
+    private void runEngineSelfTest() {
+        runOnUiThread(() -> statusView.setText("Engine self-test running..."));
+        new Thread(() -> {
+            String res;
+            final String libPath = getApplicationInfo().nativeLibraryDir + "/libvkbench.so";
+            try {
+                IProbeService svc = bindService(30000);
+                res = svc.runEngineSelfTest(0, AHB_FRAMES, libPath);
+            } catch (Throwable t) {
+                res = "Engine self-test failed: " + ProbeRunner.describe(t);
+            }
+            final String r = res;
+            runOnUiThread(() -> {
+                statusView.setText("Engine self-test done.");
+                reportView.setText(r);
+            });
+        }, "engine-self-test").start();
     }
 
     private void show(StringBuilder log) {

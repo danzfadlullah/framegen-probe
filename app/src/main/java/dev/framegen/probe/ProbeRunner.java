@@ -22,7 +22,7 @@ import java.util.Locale;
  */
 public final class ProbeRunner {
 
-    public static final String CODE_TAG = "v61";
+    public static final String CODE_TAG = "v62";
 
     /** Cached capture route for the overlay present path. */
     private static Candidate captureRoute;
@@ -544,6 +544,112 @@ public final class ProbeRunner {
         } catch (Throwable t) {
             return "Overlay present capture failed: " + describe(t);
         }
+    }
+
+    /**
+     * v62: engine self-test through libafg_engine.so (Rust). mode 0 = AHB import
+     * into Vulkan, mirror of runAhbTest: 4-point GPU sampling before and after the
+     * CPU lock plus the stride CPU read. The report format follows runAhbTest so the
+     * numbers compare directly with the C++ path.
+     */
+    public static String runEngineSelfTest(int mode, int count, String libPath) {
+        StringBuilder out = new StringBuilder(2048);
+        out.append("FrameGenProbe ").append(CODE_TAG).append(" — engine self-test mode ").append(mode).append('\n');
+        out.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+                .append(", Android ").append(Build.VERSION.RELEASE)
+                .append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n");
+        int uid = Process.myUid();
+        out.append("Probe process uid: ").append(uid)
+                .append(uid == 2000 ? " (shell)" : uid == 0 ? " (root)" : "").append('\n');
+
+        if (mode != 0) {
+            return out.append("unknown mode (only 0 exists so far).\n").toString();
+        }
+
+        List<String> notes = new ArrayList<>();
+        Candidate route = pickRoute(notes);
+        for (String n : notes) out.append("Route: ").append(n).append('\n');
+        if (route == null) return out.append("No capture route worked.\n").toString();
+        out.append("Route: ").append(route.name).append(" / ").append(route.shotClass()).append('\n');
+
+        String libDir = libPath == null ? null : libPath.substring(0, libPath.lastIndexOf('/'));
+        try {
+            GpuBridge.ensureEngineLoaded(libDir);
+        } catch (Throwable t) {
+            return out.append("engine library load failed: ").append(describe(t)).append('\n').toString();
+        }
+
+        long ctx = GpuBridge.nativeEngineSelfTestInit();
+        if (ctx == 0) {
+            return out.append("engine self-test init failed: ")
+                    .append(GpuBridge.nativeEngineLastError()).append('\n').toString();
+        }
+
+        List<Long> importUs = new ArrayList<>();
+        int ok = 0, failed = 0, earlyFrames = 0, lateFrames = 0;
+        String lastError = "";
+        int[] vals = new int[16];
+        float[] rgb = new float[64];
+        try {
+            int n = Math.max(1, Math.min(60, count));
+            for (int i = 0; i < n; i++) {
+                HardwareBuffer hb = null;
+                try {
+                    hb = route.capture();
+                    int rc = GpuBridge.nativeEngineSelfTestImport(ctx, hb, vals, rgb);
+                    if (rc != 0) {
+                        failed++;
+                        lastError = "rc " + rc + ": " + GpuBridge.nativeEngineLastError();
+                        continue;
+                    }
+                    ok++;
+                    importUs.add((long) vals[0]);
+                    int early = 0, late = 0;
+                    for (int p = 0; p < 4; p++) {
+                        if (samePixel(rgb, p, 0)) early++;
+                        if (samePixel(rgb, p, 16)) late++;
+                    }
+                    if (early == 4) earlyFrames++;
+                    if (late == 4) lateFrames++;
+                    if (ok == 1) {
+                        out.append(String.format(Locale.US,
+                                "buffer: %d x %d, stride %d, layers %d, AHB format 0x%x, VkFormat %d, CPU lock %d%n",
+                                vals[9], vals[10], vals[13], vals[11], vals[7], vals[12], vals[8]));
+                    }
+                } catch (Throwable t) {
+                    failed++;
+                    lastError = describe(t);
+                } finally {
+                    closeQuietly(hb);
+                }
+            }
+        } finally {
+            GpuBridge.nativeEngineSelfTestRelease(ctx);
+        }
+
+        out.append(String.format(Locale.US, "frames: %d tried, %d imported, %d failed%n",
+                ok + failed, ok, failed));
+        if (!lastError.isEmpty()) out.append("last error: ").append(lastError).append('\n');
+        if (ok > 0) {
+            out.append(String.format(Locale.US,
+                    "import: p50 %.2f ms, p95 %.2f ms, min %.2f ms%n",
+                    pct(importUs, 0.50) / 1000.0, pct(importUs, 0.95) / 1000.0,
+                    pct(importUs, 0.0) / 1000.0));
+            out.append(String.format(Locale.US,
+                    "pixel check before the lock: %d of %d frames match on all 4 points%n",
+                    earlyFrames, ok));
+            out.append(String.format(Locale.US,
+                    "pixel check after the lock:  %d of %d frames match on all 4 points%n",
+                    lateFrames, ok));
+            if (lateFrames == ok) {
+                out.append(earlyFrames == ok
+                        ? "AHB import: PASS (the GPU reads the buffer at once)\n"
+                        : "AHB import: PASS (the GPU needs the CPU lock first)\n");
+            } else {
+                out.append("AHB import: FAIL\n");
+            }
+        }
+        return out.toString();
     }
 
     private static void closeQuietly(HardwareBuffer hb) {

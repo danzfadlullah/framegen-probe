@@ -13,6 +13,8 @@ tmp=$(mktemp -d)
 for f in warp tiled ahb diff; do
     "$glslc" --target-env=vulkan1.1 -O -o "$tmp/$f.spv" "$here/lsfg_$f.comp"
     "$val" --target-env vulkan1.1 "$tmp/$f.spv"
+    # Task 3/4: salinan .spv mentah untuk crate Rust (include_bytes!).
+    cp "$tmp/$f.spv" "$here/lsfg_$f.spv"
 done
 
 python3 - "$tmp" "$out" <<'PY'

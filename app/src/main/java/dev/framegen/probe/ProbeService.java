@@ -37,6 +37,11 @@ public class ProbeService extends Service {
         }
 
         @Override
+        public String runEngineSelfTest(int mode, int count, String libPath) {
+            return ProbeRunner.runEngineSelfTest(mode, count, libPath);
+        }
+
+        @Override
         public void destroy() {
             stopSelf();
         }

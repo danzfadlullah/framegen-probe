@@ -11,6 +11,7 @@ import java.io.File;
 public final class GpuBridge {
 
     private static volatile boolean loaded = false;
+    private static volatile boolean engineLoaded = false;
 
     public static synchronized void ensureLoaded(String libPath) {
         if (loaded) return;
@@ -21,6 +22,26 @@ public final class GpuBridge {
         }
         loaded = true;
     }
+
+    /** Loads libvkbench.so and libafg_engine.so from the native library directory (Shizuku process). */
+    public static synchronized void ensureEngineLoaded(String libDir) {
+        ensureLoaded(libDir + "/libvkbench.so");
+        if (!engineLoaded) {
+            System.load(libDir + "/libafg_engine.so");
+            engineLoaded = true;
+        }
+    }
+
+    // ---- afg-engine (Rust), Task 3: self-test mode 0 (AHB import) ----
+
+    public static native long nativeEngineSelfTestInit();
+
+    public static native int nativeEngineSelfTestImport(long ctx, android.hardware.HardwareBuffer hb,
+            int[] vals, float[] rgb);
+
+    public static native void nativeEngineSelfTestRelease(long ctx);
+
+    public static native String nativeEngineLastError();
 
     /** Loads libvkbench.so into the app process (the probe loads it in the Shizuku process). */
     public static synchronized void ensureLoaded() {

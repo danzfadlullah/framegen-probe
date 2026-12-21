@@ -12,3 +12,6 @@ afg-engine/jniLibs/
 
 # Superpowers workspace (scratch)
 .superpowers/
+
+# C++ build intermediate (AGP externalNativeBuild)
+app/.cxx/

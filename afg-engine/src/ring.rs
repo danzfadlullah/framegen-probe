@@ -1,0 +1,1 @@
+//! Task 5: ring capture/pacing/statistik murni — host-testable, tanpa Vulkan/JNI.

@@ -40,7 +40,29 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+
+    // Engine Rust (Task 2+): libafg_engine.so dibangunkan cargo-ndk, hasilnya di
+    // afg-engine/jniLibs/<abi>/ dan dipackaging sebagai jniLibs aplikasi.
+    sourceSets["main"].jniLibs.srcDir(rootProject.projectDir.resolve("afg-engine/jniLibs"))
 }
+
+// Bangun engine Rust untuk arm64-v8a, API 34 (= minSdk aplikasi; sysroot NDK r28
+// baru punya libnativewindow.so penuh di API >= 26). ANDROID_NDK_HOME harus di-set
+// di lingkungan (mesin ini: /opt/android-sdk/ndk/28.2.13676358).
+val buildRustEngine by tasks.registering(Exec::class) {
+    val rustHome = System.getenv("CARGO_HOME") ?: "${System.getProperty("user.home")}/.cargo"
+    environment("PATH", "${rustHome}/bin:" + System.getenv("PATH"))
+    System.getenv("ANDROID_NDK_HOME")?.let { environment("ANDROID_NDK_HOME", it) }
+    workingDir(rootProject.projectDir.resolve("afg-engine"))
+    commandLine(
+        "${rustHome}/bin/cargo", "ndk", "-t", "arm64-v8a", "-P", "34",
+        "-o", rootProject.projectDir.resolve("afg-engine/jniLibs").toString(),
+        "build", "--release",
+    )
+}
+
+// preBuild = hook AGP yang selalu ada dan jalan sebelum task packaging apa pun.
+tasks.named("preBuild") { dependsOn(buildRustEngine) }
 
 dependencies {
     implementation("dev.rikka.shizuku:api:13.1.5")

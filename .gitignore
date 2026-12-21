@@ -1,0 +1,14 @@
+# Machine-local
+local.properties
+.gradle/
+
+# Build output
+build/
+app/build/
+
+# Rust engine (Task 2+)
+afg-engine/target/
+afg-engine/jniLibs/
+
+# Superpowers workspace (scratch)
+.superpowers/

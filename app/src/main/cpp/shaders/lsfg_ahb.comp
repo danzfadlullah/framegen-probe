@@ -1,0 +1,26 @@
+#version 460
+// v42: reads four points of an imported capture buffer (AHardwareBuffer as VkImage) and writes them
+// to a 4x1 RGBA16F image. v41 read one point and the GPU value did not match the CPU value, so this
+// version samples the same buffer twice: once as soon as it arrives, and once after the CPU has
+// locked and unlocked the buffer. Four spread points also make an offset or a flip visible.
+layout(local_size_x = 4, local_size_y = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D srcFrame;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D outFrame;
+
+layout(push_constant) uniform Push {
+    vec2 size;     // size of the imported frame in pixels
+    vec2 vecSize;  // unused here
+    float t;       // unused here
+    int radius;    // unused here
+    int mode;      // unused here
+    int taps;      // unused here
+} pc;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    // The four quadrant centres: (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75).
+    vec2 q = vec2(float(i & 1) * 0.5 + 0.25, float(i >> 1) * 0.5 + 0.25);
+    vec2 uv = (floor(q * pc.size) + 0.5) / pc.size;
+    imageStore(outFrame, ivec2(i, 0), texture(srcFrame, uv));
+}

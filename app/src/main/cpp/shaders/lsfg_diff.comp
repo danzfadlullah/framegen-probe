@@ -1,0 +1,36 @@
+#version 460
+// v46: mean absolute difference between a generated frame and a real frame. One thread handles an
+// 8x8 block of the generated frame and writes the mean of that block, so a small image carries the
+// error of the whole frame and the CPU can read it back cheaply.
+//
+// The two textures may have different sizes: the generated frame is full size, the real capture is
+// half size. Both are sampled at the same UV, so the comparison stays in the same place on screen.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D genFrame;
+layout(set = 0, binding = 1) uniform sampler2D realFrame;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D diffOut;
+
+layout(push_constant) uniform Push {
+    vec2 size;     // full frame size in pixels
+    vec2 vecSize;  // size of the difference grid in cells
+    float t;       // unused here
+    int radius;    // unused here
+    int mode;      // unused here
+    int taps;      // unused here
+} pc;
+
+void main() {
+    ivec2 cell = ivec2(gl_GlobalInvocationID.xy);
+    if (cell.x >= int(pc.vecSize.x) || cell.y >= int(pc.vecSize.y)) return;
+
+    vec3 acc = vec3(0.0);
+    ivec2 base = cell * 8;
+    for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 8; ++x) {
+            vec2 uv = (vec2(base + ivec2(x, y)) + 0.5) / pc.size;
+            acc += abs(texture(genFrame, uv).rgb - texture(realFrame, uv).rgb);
+        }
+    }
+    imageStore(diffOut, cell, vec4(acc / 64.0, 1.0));
+}

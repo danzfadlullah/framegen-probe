@@ -1,0 +1,121 @@
+#version 460
+// v39: tiled search. v38 showed the search is bound by memory latency, not by total work:
+// the 1/4 pass did less work than the 1/2 pass but took 11 times longer. Here each workgroup
+// loads a tile of the previous and the current frame into shared memory once, then every offset
+// reads from shared memory. Global loads per workgroup drop from 64*offsets*9 to the tile size.
+//
+// v40: taps per offset. taps = 1 matches a 3x3 block of the previous frame against a 3x3 block of
+// the current frame (9 differences). taps = 0 matches one pixel (1 difference). The coarse level of
+// a pyramid can use one pixel, because it only needs to point the refine level in the right place.
+//
+// mode 0: plain search. mode 1: add the coarse offset read from binding 4 (upper level of a
+// pyramid). binding 4 holds the 1x1 stand-in when mode is 0, so the add stays zero.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D prevFrame;
+layout(set = 0, binding = 1) uniform sampler2D curFrame;
+layout(set = 0, binding = 2, rg16f) uniform writeonly image2D vecOut;
+// Stand-in for a null descriptor: a 1x1 image, because this driver has no VK_EXT_robustness2.
+layout(set = 0, binding = 3) uniform sampler2D blankFrame;
+// Coarse offset field for mode 1; the 1x1 stand-in for mode 0.
+layout(set = 0, binding = 4) uniform sampler2D coarseField;
+
+layout(push_constant) uniform Push {
+    vec2 size;     // full frame size in pixels
+    vec2 vecSize;  // size of this pass in pixels
+    float t;       // unused here
+    int radius;    // search radius in this pass's pixels, 0..8
+    int mode;      // 0 = plain, 1 = add the coarse offset
+    int taps;      // 1 = 3x3 block of differences, 0 = one pixel
+} pc;
+
+const int MAXR = 8;
+// 8 threads plus radius on both sides plus the 1-pixel 3x3 block border.
+const int TS = 8 + 2 * MAXR + 2;
+
+shared float sPrev[TS * TS];
+shared float sCur[TS * TS];
+
+void main() {
+    ivec2 g = ivec2(gl_WorkGroupID.xy) * 8;
+    int r = clamp(pc.radius, 0, MAXR);
+    int span = 8 + 2 * r + 2;
+    ivec2 origin = g - ivec2(r + 1);
+
+    // All threads take part in the tile load, also those past the end of the field.
+    int n = span * span;
+    for (int i = int(gl_LocalInvocationIndex); i < n; i += 64) {
+        int ty = i / span;
+        int tx = i - ty * span;
+        vec2 uv = (vec2(origin + ivec2(tx, ty)) + 0.5) / pc.vecSize;
+        sPrev[ty * TS + tx] = texture(prevFrame, uv).x;
+        sCur[ty * TS + tx] = texture(curFrame, uv).x;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    ivec2 lp = ivec2(gl_LocalInvocationID.xy);
+    ivec2 p = g + lp;
+    if (p.x >= int(pc.vecSize.x) || p.y >= int(pc.vecSize.y)) return;
+
+    vec2 uv = (vec2(p) + 0.5) / pc.vecSize;
+    vec2 stepFull = pc.size / pc.vecSize;
+    // Where this thread's block sits inside the tile.
+    ivec2 base = lp + ivec2(r + 1);
+    bool block = pc.taps == 1;
+
+    float pv[9];
+    if (block) {
+        for (int by = -1; by <= 1; ++by) {
+            for (int bx = -1; bx <= 1; ++bx) {
+                pv[(by + 1) * 3 + (bx + 1)] = sPrev[(base.y + by) * TS + (base.x + bx)];
+            }
+        }
+    } else {
+        pv[0] = sPrev[base.y * TS + base.x];
+    }
+
+    // v47: score the zero offset first and replace it only with a strictly better one. v46 showed why:
+    // on a still scene, or on a flat block, many offsets score the same, the old loop took the first
+    // (a corner offset), and the warp then moved pixels that had not moved.
+    ivec2 best = ivec2(0);
+    float bestScore = 0.0;
+    if (block) {
+        for (int by = -1; by <= 1; ++by) {
+            for (int bx = -1; bx <= 1; ++bx) {
+                bestScore += abs(pv[(by + 1) * 3 + (bx + 1)]
+                                 - sCur[(base.y + by) * TS + base.x + bx]);
+            }
+        }
+    } else {
+        bestScore = abs(pv[0] - sCur[base.y * TS + base.x]);
+    }
+    for (int dy = -r; dy <= r; ++dy) {
+        for (int dx = -r; dx <= r; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            float score = 0.0;
+            if (block) {
+                for (int by = -1; by <= 1; ++by) {
+                    int row = (base.y + by + dy) * TS + base.x + dx;
+                    score += abs(pv[(by + 1) * 3 + 0] - sCur[row - 1]);
+                    score += abs(pv[(by + 1) * 3 + 1] - sCur[row]);
+                    score += abs(pv[(by + 1) * 3 + 2] - sCur[row + 1]);
+                }
+            } else {
+                score = abs(pv[0] - sCur[(base.y + dy) * TS + base.x + dx]);
+            }
+            if (score < bestScore) {
+                bestScore = score;
+                best = ivec2(dx, dy);
+            }
+        }
+    }
+
+    vec2 flow = vec2(best) * stepFull;
+    // Mode 1 adds the coarse level's offset; mode 0 reads the 1x1 stand-in, which is zero.
+    flow += texture(coarseField, uv).xy * float(pc.mode == 1 ? 1 : 0);
+    // Keep the 1x1 stand-in in binding 3 in use, as in the other shaders.
+    float guard = pc.size.x > 0.0 ? 0.0 : 1.0;
+    flow += vec2(texture(blankFrame, vec2(0.5)).x) * guard;
+    imageStore(vecOut, p, vec4(flow, 0.0, 0.0));
+}

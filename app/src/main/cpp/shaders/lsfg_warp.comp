@@ -1,0 +1,42 @@
+#version 460
+// v36: pass 2 of a two-pass frame generation core, at full frame size. It reads the offset field
+// that lsfg_search.comp wrote, warps the previous and the current frame along that offset and
+// blends them. Two texture taps per pixel plus one tap on the offset field.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D prevFrame;
+layout(set = 0, binding = 1) uniform sampler2D curFrame;
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D outFrame;
+// Stand-in for a null descriptor: a 1x1 image, because this driver has no VK_EXT_robustness2.
+layout(set = 0, binding = 3) uniform sampler2D blankFrame;
+// The offset field, in full-frame pixels. A different size than the frame is allowed.
+layout(set = 0, binding = 4) uniform sampler2D vecFrame;
+
+layout(push_constant) uniform Push {
+    vec2 size;     // full frame size in pixels
+    vec2 vecSize;  // size of the offset field in pixels
+    float t;       // middle position, measured from the two captures, near 0.5
+    int radius;    // unused here
+    int mode;      // unused here; keeps the same push block size as lsfg_tiled.comp
+    int taps;      // unused here; keeps the same push block size as lsfg_tiled.comp
+} pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.size.x) || p.y >= int(pc.size.y)) return;
+
+    vec2 uv = (vec2(p) + 0.5) / pc.size;
+    vec2 flow = texture(vecFrame, uv).xy / pc.size;
+
+    // v48: the search writes the motion of prev to cur, so a point at p in prev sits at p + flow in
+    // cur and at p + flow * t in the middle. v46 and v47 had the two signs swapped, which pushed the
+    // picture the wrong way and made every chain lose to a plain cross-fade.
+    float t = pc.t;
+    vec4 a = texture(prevFrame, uv - flow * t);
+    vec4 b = texture(curFrame, uv + flow * (1.0 - t));
+    vec4 o = mix(a, b, t);
+    // Touches the 1x1 stand-in; the weight is zero, so the value stays the blend.
+    float guard = pc.size.x > 0.0 ? 0.0 : 1.0;
+    o += texture(blankFrame, vec2(0.5)) * guard;
+    imageStore(outFrame, p, o);
+}

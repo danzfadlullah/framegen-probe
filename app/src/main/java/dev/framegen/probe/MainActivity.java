@@ -163,7 +163,7 @@ public class MainActivity extends Activity implements Shizuku.OnRequestPermissio
     private void runAllTests() {
         runButton.setEnabled(false);
         reportView.setText("Running all tests. It takes about 40 seconds. Keep this screen on.\n");
-        final String libPath = getApplicationInfo().nativeLibraryDir + "/libprobe.so";
+        final String libPath = getApplicationInfo().nativeLibraryDir + "/libvkbench.so";
         final String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
 
         new Thread(() -> {
@@ -294,7 +294,7 @@ public class MainActivity extends Activity implements Shizuku.OnRequestPermissio
                 return;
             }
             String res;
-            final String libPath = getApplicationInfo().nativeLibraryDir + "/libprobe.so";
+            final String libPath = getApplicationInfo().nativeLibraryDir + "/libvkbench.so";
             try {
                 IProbeService svc = bindService(30000);
                 res = svc.runOverlayPresentCapture(s, 5, libPath);

@@ -22,6 +22,23 @@ public final class GpuBridge {
         loaded = true;
     }
 
+    /** Loads libvkbench.so into the app process (the probe loads it in the Shizuku process). */
+    public static synchronized void ensureLoaded() {
+        if (!loaded) {
+            System.loadLibrary("vkbench");
+            loaded = true;
+        }
+    }
+
+    /** Prints what the Vulkan driver of this device offers. Loads libvulkan.so itself. */
+    public static native String nativeVulkanReport();
+
+    /** v43: runs the frame generation chains on the stock Vulkan driver, offscreen. */
+    public static native String nativeComputeBench(int width, int height, int frames);
+
+    /** M4: presents a moving test pattern for the given number of seconds. */
+    public static native String nativeOverlayPresentLoop(android.view.Surface surface, int seconds);
+
     public static native long nativeQualityInit(int width, int height);
     public static native String nativeQualityReport(long ctx);
     public static native int nativeQualityRun(long ctx, android.hardware.HardwareBuffer a,

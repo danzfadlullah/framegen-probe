@@ -1,5 +1,3 @@
-import android.os.IBinder;
-
 package dev.framegen.probe;
 
 import android.app.Service;
@@ -13,7 +11,7 @@ import android.util.Log;
 /**
  * Shizuku user-service. Hosts ProbeRunner in the shell/root process and answers AIDL calls.
  */
-public class ProbeService extends Service implements IProbeService {
+public class ProbeService extends Service {
 
     private static final String TAG = "FrameGenProbe";
 

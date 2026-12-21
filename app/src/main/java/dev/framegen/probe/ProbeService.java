@@ -42,6 +42,21 @@ public class ProbeService extends Service {
         }
 
         @Override
+        public void startEngine(android.view.Surface surface, int seconds, String libPath) {
+            ProbeRunner.startEngine(ProbeService.this, surface, seconds, libPath);
+        }
+
+        @Override
+        public void stopEngine() {
+            ProbeRunner.stopEngine();
+        }
+
+        @Override
+        public String engineReport() {
+            return ProbeRunner.engineReport();
+        }
+
+        @Override
         public void destroy() {
             stopSelf();
         }

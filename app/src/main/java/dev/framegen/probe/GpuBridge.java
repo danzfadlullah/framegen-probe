@@ -53,6 +53,19 @@ public final class GpuBridge {
 
     public static native void nativeEngineChainRelease(long ctx);
 
+    // ---- afg-engine (Rust), Task 6/7: engine runtime ----
+
+    public static native long nativeEngineStart(android.view.Surface surface, int seconds);
+
+    public static native int nativeEnginePushFrame(long ctx, android.hardware.HardwareBuffer hb,
+            long stampNs, int seq);
+
+    public static native void nativeEngineStop(long ctx);
+
+    public static native String nativeEngineReport(long ctx);
+
+    public static native void nativeEngineRelease(long ctx);
+
     /** Loads libvkbench.so into the app process (the probe loads it in the Shizuku process). */
     public static synchronized void ensureLoaded() {
         if (!loaded) {

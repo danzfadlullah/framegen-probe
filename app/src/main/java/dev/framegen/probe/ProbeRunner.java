@@ -27,6 +27,126 @@ public final class ProbeRunner {
     /** Cached capture route for the overlay present path. */
     private static Candidate captureRoute;
 
+    // ---------------------------------------------------------------- engine (v62)
+
+    /** Engine host pointer (Rust); 0 = not running. */
+    private static volatile long engineCtx = 0;
+    private static volatile Thread captureThread;
+    private static volatile boolean captureRunning = false;
+
+    /**
+     * Start the frame generation engine: Rust host + swapchain on the overlay
+     * surface, then a paced capture thread in this process. Non-blocking; poll
+     * {@link #engineReport()} until done/failed.
+     */
+    public static synchronized String startEngine(android.content.Context context,
+            android.view.Surface surface, int seconds, String libPath) {
+        if (engineCtx != 0) return "engine already running\n";
+        String libDir = libPath == null ? null : libPath.substring(0, libPath.lastIndexOf('/'));
+        try {
+            GpuBridge.ensureEngineLoaded(libDir);
+        } catch (Throwable t) {
+            return "engine library load failed: " + describe(t) + "\n";
+        }
+        long ctx = GpuBridge.nativeEngineStart(surface, seconds);
+        if (ctx == 0) {
+            return "engine start failed: " + GpuBridge.nativeEngineLastError() + "\n";
+        }
+        // Refresh for pacing: the engine needs ~refresh/2 captures per second.
+        int refreshHz = 60;
+        try {
+            android.hardware.display.DisplayManager dm = (android.hardware.display.DisplayManager)
+                    context.getSystemService(android.content.Context.DISPLAY_SERVICE);
+            if (dm != null) {
+                android.view.Display d = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+                if (d != null && d.getRefreshRate() > 0) refreshHz = Math.round(d.getRefreshRate());
+            }
+        } catch (Throwable ignored) {
+            // 60 Hz default; the engine measures the present period itself.
+        }
+        engineCtx = ctx;
+        captureRunning = true;
+        final int refreshFinal = refreshHz;
+        captureThread = new Thread(() -> captureLoop(ctx, refreshFinal), "capture-engine");
+        captureThread.start();
+        return "engine started (" + seconds + "s, target ~" + (refreshHz / 2) + " captures/s)\n";
+    }
+
+    /** Paced capture loop: ~refresh/2 captures per second, token pacing (v25/v29). */
+    private static void captureLoop(long ctx, int refreshHz) {
+        long intervalNs = 2_000_000_000L / Math.max(1, refreshHz);
+        long seq = 0;
+        long next = System.nanoTime();
+        while (captureRunning) {
+            long now = System.nanoTime();
+            if (now < next) {
+                try {
+                    Thread.sleep((next - now) / 1_000_000L, (int) ((next - now) % 1_000_000L));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+                if (!captureRunning) break;
+            }
+            long stamp = System.nanoTime();
+            HardwareBuffer hb = null;
+            try {
+                hb = captureOne();
+                int rc = GpuBridge.nativeEnginePushFrame(ctx, hb, stamp, (int) seq);
+                if (rc != 0) {
+                    // Engine not running (or error): stop pushing; report explains.
+                    break;
+                }
+            } catch (Throwable t) {
+                // Capture failed: continue to the next token; the gap shows in the report.
+            } finally {
+                closeQuietly(hb);
+            }
+            seq++;
+            next += intervalNs;
+            long after = System.nanoTime();
+            if (after > next + intervalNs) {
+                // Overran a whole token: reset the schedule, never burst (v25).
+                next = after;
+            }
+        }
+    }
+
+    /** Stop: capture thread first, then the engine drains (spec stop sequence). */
+    public static synchronized String stopEngine() {
+        captureRunning = false;
+        Thread t = captureThread;
+        if (t != null) {
+            try {
+                t.join(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            captureThread = null;
+        }
+        long ctx = engineCtx;
+        if (ctx != 0) {
+            GpuBridge.nativeEngineStop(ctx);
+        }
+        return "stop requested\n";
+    }
+
+    /**
+     * Engine report; first line starts with running/done/failed. On a final
+     * report the host is released (thread already stopped).
+     */
+    public static synchronized String engineReport() {
+        long ctx = engineCtx;
+        if (ctx == 0) return "failed: engine not running\n";
+        String r = GpuBridge.nativeEngineReport(ctx);
+        if (r == null) return "failed: report null\n";
+        if (r.startsWith("done") || r.startsWith("failed")) {
+            GpuBridge.nativeEngineRelease(ctx);
+            engineCtx = 0;
+        }
+        return r;
+    }
+
     /** Returns one captured frame. Used by the overlay present path. */
     public static synchronized HardwareBuffer captureOne() throws Exception {
         if (captureRoute == null) {

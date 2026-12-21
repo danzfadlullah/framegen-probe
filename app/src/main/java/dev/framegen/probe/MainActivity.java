@@ -479,7 +479,7 @@ public class MainActivity extends Activity implements Shizuku.OnRequestPermissio
                 .daemon(true)
                 .processNameSuffix("probe")
                 .debuggable(false)
-                .version(61);
+                .version(62);
     }
 
     private IProbeService bindService(long timeoutMs) throws Exception {

@@ -40,4 +40,18 @@ interface IProbeService {
      * library path (libvkbench.so); libafg_engine.so is loaded from the same directory.
      */
     String runEngineSelfTest(int mode, int count, String libPath) = 8;
+
+    /**
+     * v62: start the frame generation engine (Task 6-7). surface = the overlay's
+     * surface; seconds = run duration; libPath = libvkbench.so path (libafg_engine.so
+     * loads from the same directory). Non-blocking: poll engineReport until the line
+     * starts with done/failed.
+     */
+    void startEngine(in Surface surface, int seconds, String libPath) = 9;
+
+    /** v62: stop the engine (capture thread first, then engine drain). */
+    void stopEngine() = 10;
+
+    /** v62: engine report; first line starts with running/done/failed. */
+    String engineReport() = 11;
 }

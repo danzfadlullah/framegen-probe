@@ -48,7 +48,10 @@ public final class ProbeRunner {
         } catch (Throwable t) {
             return "engine library load failed: " + describe(t) + "\n";
         }
-        long ctx = GpuBridge.nativeEngineStart(surface, seconds);
+        // Jangkar clock: stamp Java tepat sebelum JNI; engine memetakan stamp
+        // capture ke domain Rust lewat jangkar ini (latensi capture->present).
+        long j0 = System.nanoTime();
+        long ctx = GpuBridge.nativeEngineStart(surface, seconds, j0);
         if (ctx == 0) {
             return "engine start failed: " + GpuBridge.nativeEngineLastError() + "\n";
         }
@@ -138,13 +141,23 @@ public final class ProbeRunner {
     public static synchronized String engineReport() {
         long ctx = engineCtx;
         if (ctx == 0) return "failed: engine not running\n";
-        String r = GpuBridge.nativeEngineReport(ctx);
-        if (r == null) return "failed: report null\n";
-        if (r.startsWith("done") || r.startsWith("failed")) {
+        String body = GpuBridge.nativeEngineReport(ctx);
+        if (body == null) return "failed: report null\n";
+        if (body.startsWith("done") || body.startsWith("failed")) {
             GpuBridge.nativeEngineRelease(ctx);
             engineCtx = 0;
         }
-        return r;
+        StringBuilder out = new StringBuilder(body.length() + 256);
+        out.append("FrameGenProbe ").append(CODE_TAG).append(" — engine\n");
+        out.append("Device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+                .append(", Android ").append(Build.VERSION.RELEASE)
+                .append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n");
+        int uid = Process.myUid();
+        out.append("Probe process uid: ").append(uid)
+                .append(uid == 2000 ? " (shell)" : uid == 0 ? " (root)" : "").append('\n');
+        if (captureRoute != null) out.append("Route: ").append(captureRoute.name).append('\n');
+        out.append(body);
+        return out.toString();
     }
 
     /** Returns one captured frame. Used by the overlay present path. */

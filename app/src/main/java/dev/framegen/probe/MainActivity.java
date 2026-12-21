@@ -386,7 +386,8 @@ public class MainActivity extends Activity implements Shizuku.OnRequestPermissio
                     if (r == null) r = "failed: report null";
                     last.setLength(0);
                     last.append(r);
-                    if (r.startsWith("done") || r.startsWith("failed")) break;
+                    // Header Java di depan; baris fase engine ada setelahnya.
+                    if (r.contains("\ndone:") || r.contains("\nfailed:") || r.startsWith("failed:")) break;
                 }
                 res = last.length() == 0 ? "failed: no report" : last.toString();
             } catch (Throwable t) {

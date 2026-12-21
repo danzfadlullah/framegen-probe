@@ -9,6 +9,7 @@ pub mod ahb;
 pub mod chain;
 pub mod engine;
 pub mod ffi;
+pub mod report;
 pub mod ring;
 pub mod scheduler;
 pub mod selftest;
@@ -234,6 +235,7 @@ pub extern "system" fn Java_dev_framegen_probe_GpuBridge_nativeEngineStart<'loca
     _class: JClass<'local>,
     surface: JObject<'local>,
     seconds: jint,
+    start_stamp_ns: jlong,
 ) -> jlong {
     unowned_env
         .with_env(|env| -> jni::errors::Result<jlong> {
@@ -245,7 +247,7 @@ pub extern "system" fn Java_dev_framegen_probe_GpuBridge_nativeEngineStart<'loca
                 selftest::set_last_error("ANativeWindow_fromSurface failed");
                 return Ok(0);
             }
-            match engine::EngineHost::new(window, seconds) {
+            match engine::EngineHost::new(window, seconds, start_stamp_ns) {
                 Ok(host) => Ok(Box::into_raw(Box::new(host)) as *mut c_void as jlong),
                 Err(e) => {
                     unsafe { ffi::ANativeWindow_release(window) };

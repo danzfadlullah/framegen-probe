@@ -55,7 +55,8 @@ public final class GpuBridge {
 
     // ---- afg-engine (Rust), Task 6/7: engine runtime ----
 
-    public static native long nativeEngineStart(android.view.Surface surface, int seconds);
+    public static native long nativeEngineStart(android.view.Surface surface, int seconds,
+            long startStampNs);
 
     public static native int nativeEnginePushFrame(long ctx, android.hardware.HardwareBuffer hb,
             long stampNs, int seq);

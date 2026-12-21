@@ -102,10 +102,15 @@ pub struct EngineState {
     pub presented_repeat: u64,
     pub skipped_gen: u64,
     pub gen_wall_us: Vec<i64>,
+    pub latency_real_us: Vec<i64>,
+    pub latency_gen_us: Vec<i64>,
+    pub t_samples: Vec<f32>,
     pub missed: u64,
     pub period_ns: i64,
     pub depth_max: i64,
     pub depth_at_stop: i64,
+    pub elapsed_s: f64,
+    pub duration_s: f64,
 }
 
 impl EngineState {
@@ -119,10 +124,15 @@ impl EngineState {
             presented_repeat: 0,
             skipped_gen: 0,
             gen_wall_us: Vec::new(),
+            latency_real_us: Vec::new(),
+            latency_gen_us: Vec::new(),
+            t_samples: Vec::new(),
             missed: 0,
             period_ns: 0,
             depth_max: 0,
             depth_at_stop: 0,
+            elapsed_s: 0.0,
+            duration_s: 0.0,
         }
     }
 }
@@ -178,7 +188,11 @@ unsafe impl Sync for EngineHost {}
 impl EngineHost {
     /// Bangun mesin: konteks chain 720x1600 + swapchain di atas window, lalu
     /// jalankan thread mesin. Window menjadi milik host (dilepas saat drop).
-    pub fn new(window: *mut ffi::ANativeWindow, seconds: i32) -> Result<Self, String> {
+    /// j0_ns = System.nanoTime() Java yang diambil tepat sebelum panggilan
+    /// JNI; r0 = Instant::now() di sini — keduanya jangkar clock sama
+    /// (CLOCK_MONOTONIC), dipakai memetakan stamp capture ke domain Rust.
+    pub fn new(window: *mut ffi::ANativeWindow, seconds: i32, j0_ns: i64) -> Result<Self, String> {
+        let r0 = Instant::now();
         let (w, h) = unsafe {
             (ffi::ANativeWindow_getWidth(window).max(1) as u32,
              ffi::ANativeWindow_getHeight(window).max(1) as u32)
@@ -187,12 +201,13 @@ impl EngineHost {
         let duration = Duration::from_secs(seconds.max(1) as u64);
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(EngineState::new()));
+        state.lock().unwrap().duration_s = duration.as_secs_f64();
         let join = std::thread::Builder::new()
             .name("afg-engine".into())
             .spawn({
                 let stop = stop.clone();
                 let state = state.clone();
-                move || engine_loop(vk, state, stop, duration, Instant::now())
+                move || engine_loop(vk, state, stop, duration, r0, j0_ns)
             })
             .map_err(|e| format!("spawn engine thread failed: {e}"))?;
         Ok(Self {
@@ -236,7 +251,7 @@ impl EngineHost {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    /// Laporan ala probe (format penuh datang di Task 9).
+    /// Laporan lengkap lewat peredang murni (Task 9).
     pub fn report(&self) -> String {
         let st = match self.state.lock() {
             Ok(g) => g,
@@ -247,40 +262,28 @@ impl EngineHost {
             Phase::Done => "done",
             Phase::Failed => "failed",
         };
-        let mut gens = st.gen_wall_us.clone();
-        gens.sort_unstable();
-        let pct = |v: &[i64], q: f64| -> f64 {
-            if v.is_empty() {
-                return 0.0;
-            }
-            let idx = (q * (v.len() as f64 - 1.0)).round() as usize;
-            v[idx.min(v.len() - 1)] as f64 / 1000.0
-        };
-        format!(
-            "{phase}: {}\n\
-             presented: real {} gen {} repeat {} | skipped gen {}\n\
-             captured {} | violations {} | capture repeats {}\n\
-             capture gap: count {} max {:.2} ms\n\
-             missed vsync: {} | period {} ns\n\
-             present depth: max {} at stop {}\n\
-             gen wall p50/p95: {:.2}/{:.2} ms\n",
-            st.reason,
-            st.presented_real,
-            st.presented_gen,
-            st.presented_repeat,
-            st.skipped_gen,
-            st.ring.captured,
-            st.ring.violations,
-            st.ring.repeats,
-            st.ring.gap_count,
-            st.ring.gap_max_ns as f64 / 1e6,
-            st.missed,
-            st.period_ns,
-            st.depth_max,
-            st.depth_at_stop,
-            pct(&gens, 0.50),
-            pct(&gens, 0.95),
-        )
+        crate::report::format_report(&crate::report::ReportStats {
+            phase,
+            reason: st.reason.clone(),
+            duration_s: st.elapsed_s,
+            presented_real: st.presented_real,
+            presented_gen: st.presented_gen,
+            presented_repeat: st.presented_repeat,
+            skipped_gen: st.skipped_gen,
+            captured: st.ring.captured,
+            violations: st.ring.violations,
+            capture_repeats: st.ring.repeats,
+            gap_count: st.ring.gap_count,
+            gap_max_ms: st.ring.gap_max_ns as f64 / 1e6,
+            period_ns: st.period_ns,
+            missed: st.missed,
+            depth_max: st.depth_max,
+            depth_at_stop: st.depth_at_stop,
+            gen_wall_us: st.gen_wall_us.clone(),
+            latency_real_us: st.latency_real_us.clone(),
+            latency_gen_us: st.latency_gen_us.clone(),
+            t_samples: st.t_samples.clone(),
+        })
     }
 }
 
@@ -780,12 +783,20 @@ enum SlotOutcome {
     Failed(String),
 }
 
+/// Petakan stamp capture Java (domain System.nanoTime) ke domain Rust lewat
+/// jangkar (anchor_j0, anchor_r0) — kedua clock CLOCK_MONOTONIC berrate sama.
+fn map_stamp(anchor_r0: Instant, anchor_j0: i64, stamp: i64) -> Instant {
+    let delta = (stamp - anchor_j0).max(0) as u64;
+    anchor_r0 + Duration::from_nanos(delta)
+}
+
 fn engine_loop(
     vk: EngineVk,
     state: Arc<Mutex<EngineState>>,
     stop: Arc<AtomicBool>,
     duration: Duration,
     start: Instant,
+    j0_ns: i64,
 ) {
     let mut vk = vk;
     // Warmup: tunggu frame pertama (present sebelum ada frame = gambar kosong).
@@ -796,27 +807,32 @@ fn engine_loop(
         std::thread::sleep(Duration::from_millis(5));
     }
     if stop.load(Ordering::SeqCst) || start.elapsed() >= duration {
-        finish(&mut vk, &state, "stopped before first frame", Phase::Done);
+        finish(&mut vk, &state, "stopped before first frame", Phase::Done, start, duration);
         return;
     }
     while !stop.load(Ordering::SeqCst) && start.elapsed() < duration {
-        match engine_slot(&mut vk, &state) {
+        match engine_slot(&mut vk, &state, start, j0_ns) {
             SlotOutcome::Ok => {}
             SlotOutcome::Done(reason) => {
-                finish(&mut vk, &state, &reason, Phase::Done);
+                finish(&mut vk, &state, &reason, Phase::Done, start, duration);
                 return;
             }
             SlotOutcome::Failed(reason) => {
-                finish(&mut vk, &state, &reason, Phase::Failed);
+                finish(&mut vk, &state, &reason, Phase::Failed, start, duration);
                 return;
             }
         }
     }
-    finish(&mut vk, &state, "duration reached", Phase::Done);
+    finish(&mut vk, &state, "duration reached", Phase::Done, start, duration);
 }
 
 /// Satu slot vsync: reap fence slot -> acquire -> generasi? -> nyata? -> ulang?
-fn engine_slot(vk: &mut EngineVk, state: &Arc<Mutex<EngineState>>) -> SlotOutcome {
+fn engine_slot(
+    vk: &mut EngineVk,
+    state: &Arc<Mutex<EngineState>>,
+    start: Instant,
+    j0_ns: i64,
+) -> SlotOutcome {
     // Rotasi slot; tunggu fence submit sebelumnya (panen kedalaman).
     vk.slot = (vk.slot + 1) % 2;
     let slot = vk.slot;
@@ -867,16 +883,23 @@ fn engine_slot(vk: &mut EngineVk, state: &Arc<Mutex<EngineState>>) -> SlotOutcom
     }
     vk.last_acquire = Some(t_acq);
 
+    // Elapsed live untuk laporan running.
+    {
+        let mut st = state.lock().unwrap();
+        st.elapsed_s = start.elapsed().as_secs_f64();
+    }
+
     // 1. Peluang generasi: pasangan tersedia + slot bebas.
-    let gen_job: Option<(u64, u64, f32, u64)> = {
+    let gen_job: Option<(u64, u64, f32, u64, i64)> = {
         let mut st = state.lock().unwrap();
         if let Some(f) = st.ring.latest() {
             if vk.gen_slot.can_take(f.seq) {
                 if let Some((a, b)) = st.ring.take_pair() {
                     let t = st.ring.t_calc();
                     let bseq = b.seq;
+                    let bstamp = b.stamp_ns;
                     vk.gen_slot.start(bseq);
-                    Some((a.handle, b.handle, t, bseq))
+                    Some((a.handle, b.handle, t, bseq, bstamp))
                 } else {
                     None
                 }
@@ -887,7 +910,7 @@ fn engine_slot(vk: &mut EngineVk, state: &Arc<Mutex<EngineState>>) -> SlotOutcom
             None
         }
     };
-    if let Some((ah, bh, t, bseq)) = gen_job {
+    if let Some((ah, bh, t, bseq, bstamp)) = gen_job {
         match vk.generate(ah, bh, t) {
             Ok(wall_us) => {
                 vk.gen_wall.push(wall_us);
@@ -898,7 +921,11 @@ fn engine_slot(vk: &mut EngineVk, state: &Arc<Mutex<EngineState>>) -> SlotOutcom
                     if let Err(e) = vk.blit_present(out, SrcKind::Generated, img_idx) {
                         return SlotOutcome::Failed(format!("present generated: {e}"));
                     }
-                    state.lock().unwrap().presented_gen += 1;
+                    let mut st = state.lock().unwrap();
+                    st.presented_gen += 1;
+                    st.t_samples.push(t);
+                    let lat = Instant::now().duration_since(map_stamp(start, j0_ns, bstamp));
+                    st.latency_gen_us.push(lat.as_micros().max(0) as i64);
                     return SlotOutcome::Ok;
                 }
                 state.lock().unwrap().skipped_gen += 1;
@@ -911,13 +938,13 @@ fn engine_slot(vk: &mut EngineVk, state: &Arc<Mutex<EngineState>>) -> SlotOutcom
     }
 
     // 2. Frame nyata baru: segera, tanpa menunggu generasi.
-    let new_real: Option<(u64, u64)> = {
+    let new_real: Option<(u64, u64, i64)> = {
         let st = state.lock().unwrap();
         st.ring.latest()
             .filter(|f| f.seq > vk.last_real_seq)
-            .map(|f| (f.handle, f.seq))
+            .map(|f| (f.handle, f.seq, f.stamp_ns))
     };
-    if let Some((h, seq)) = new_real {
+    if let Some((h, seq, stamp)) = new_real {
         if let Err(e) = vk.import_real(h) {
             return SlotOutcome::Failed(format!("import real: {e}"));
         }
@@ -926,7 +953,10 @@ fn engine_slot(vk: &mut EngineVk, state: &Arc<Mutex<EngineState>>) -> SlotOutcom
             if let Err(e) = vk.blit_present(img, SrcKind::FreshImported, img_idx) {
                 return SlotOutcome::Failed(format!("present real: {e}"));
             }
-            state.lock().unwrap().presented_real += 1;
+            let mut st = state.lock().unwrap();
+            st.presented_real += 1;
+            let lat = Instant::now().duration_since(map_stamp(start, j0_ns, stamp));
+            st.latency_real_us.push(lat.as_micros().max(0) as i64);
             return SlotOutcome::Ok;
         }
     }
@@ -944,7 +974,14 @@ fn engine_slot(vk: &mut EngineVk, state: &Arc<Mutex<EngineState>>) -> SlotOutcom
 
 /// Urutan stop: idle -> panen semua fence (outstanding = gerbang M4) -> mirror
 /// statistik ke state.
-fn finish(vk: &mut EngineVk, state: &Arc<Mutex<EngineState>>, reason: &str, phase: Phase) {
+fn finish(
+    vk: &mut EngineVk,
+    state: &Arc<Mutex<EngineState>>,
+    reason: &str,
+    phase: Phase,
+    start: Instant,
+    duration: Duration,
+) {
     unsafe {
         let _ = vk.chain.ctx.device.device_wait_idle();
         let mut outstanding = 0i64;
@@ -964,6 +1001,8 @@ fn finish(vk: &mut EngineVk, state: &Arc<Mutex<EngineState>>, reason: &str, phas
         st.depth_max = vk.present_queue.depth_max();
         st.period_ns = vk.period_ns;
         st.gen_wall_us = std::mem::take(&mut vk.gen_wall);
+        st.elapsed_s = start.elapsed().as_secs_f64();
+        st.duration_s = duration.as_secs_f64();
         st.phase = phase;
         st.reason = reason.to_string();
     }

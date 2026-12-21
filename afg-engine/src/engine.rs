@@ -182,6 +182,9 @@ struct EngineVk {
     prev_real_import: Option<ImportedAhb>,
     /// Giliran gambar keluaran chain (double buffer).
     out_idx: usize,
+    /// Frame nyata pernah dipresent? Frame pertama diterima tanpa syarat seq
+    /// (seq capture bisa mulai dari 0; `last_real_seq` awal juga 0).
+    real_seen: bool,
     last_real_seq: u64,
     real_w: i32,
     real_h: i32,
@@ -534,6 +537,7 @@ impl EngineVk {
                 last_real_import: None,
                 prev_real_import: None,
                 out_idx: 0,
+                real_seen: false,
                 last_real_seq: 0,
                 real_w: 0,
                 real_h: 0,
@@ -850,6 +854,11 @@ fn map_stamp(anchor_r0: Instant, anchor_j0: i64, stamp: i64) -> Instant {
 /// Dipanggil thread mesin hanya setelah generasi terkait selesai: impor
 /// mereka sudah hancur, dan frame retired tidak lagi terjangkau import
 /// mendatang (bukan bagian a/b ring).
+///
+/// Referensi retired boleh dilepas sedangkan impor NYATANYA
+/// (`last_real_import`) masih hidup: VkImage hasil impor AHB memegang
+/// referensi AHB sendiri selama hidupnya (asumsi umur yang sama dengan
+/// vkbench.cpp:3427) — memori tetap hidup untuk blit yang masih pending.
 fn release_retired(state: &Arc<Mutex<EngineState>>) {
     let retired = state.lock().unwrap().ring.take_retired();
     for f in retired {
@@ -1049,18 +1058,26 @@ fn engine_slot(
         }
     }
 
-    // 2. Frame nyata baru: segera, tanpa menunggu generasi.
+    // 2. Frame nyata baru: segera, tanpa menunggu generasi. Frame pertama
+    // selalu diterima — seq capture bisa mulai dari 0 dan `last_real_seq`
+    // awal juga 0, sehingga perbandingan seq murni akan menolak frame
+    // pertama (dead-end "no frame to present", review round 2).
     let new_real: Option<(u64, u64, i64)> = {
         let st = state.lock().unwrap();
-        st.ring.latest()
-            .filter(|f| f.seq > vk.last_real_seq)
-            .map(|f| (f.handle, f.seq, f.stamp_ns))
+        let latest = st.ring.latest();
+        let fresh = match (vk.real_seen, latest) {
+            (_, Some(f)) if !vk.real_seen => Some(f),
+            (true, Some(f)) if f.seq > vk.last_real_seq => Some(f),
+            _ => None,
+        };
+        fresh.map(|f| (f.handle, f.seq, f.stamp_ns))
     };
     if let Some((h, seq, stamp)) = new_real {
         if let Err(e) = vk.import_real(h) {
             return SlotOutcome::Failed(format!("import real: {e}"));
         }
         vk.last_real_seq = seq;
+        vk.real_seen = true;
         if let Some(img) = vk.last_real_import.map(|i| i.image) {
             if let Err(e) = vk.blit_present(img, SrcKind::FreshImported, img_idx) {
                 return SlotOutcome::Failed(format!("present real: {e}"));
@@ -1122,14 +1139,16 @@ fn finish(
     unsafe {
         let _ = vk.chain.ctx.device.device_wait_idle();
     }
-    // Uras kepemilikan ring: a, b, retired. Aman setelah wait_idle — tidak ada
-    // impor yang masih membaca memori frame.
-    let leftover = state.lock().unwrap().ring.drain();
-    for f in leftover {
-        unsafe { ffi::AHardwareBuffer_release(f.handle as *mut ffi::AHardwareBuffer) };
-    }
-    {
-        let mut st = state.lock().unwrap();
+    // Fase + statistik + uras ring dalam SATU critical section: push_frame
+    // yang menyusul selalu melihat fase final dan melepas referensinya
+    // sendiri (menutup jendela bocor drain-vs-flip, review round 2). Lock
+    // toleran poison — konsisten dengan tempat lain; uras tetap terjadi.
+    // Uras aman setelah wait_idle: tidak ada impor yang membaca memori frame.
+    let leftover = {
+        let mut st = match state.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
         st.depth_at_stop = outstanding;
         st.depth_max = vk.present_queue.depth_max();
         st.period_ns = vk.period_ns;
@@ -1138,5 +1157,9 @@ fn finish(
         st.duration_s = duration.as_secs_f64();
         st.phase = phase;
         st.reason = reason.to_string();
+        st.ring.drain()
+    };
+    for f in leftover {
+        unsafe { ffi::AHardwareBuffer_release(f.handle as *mut ffi::AHardwareBuffer) };
     }
 }
